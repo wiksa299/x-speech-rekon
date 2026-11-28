@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  XSL_CUDA_ARCHITECTURES: '75-virtual;86-real;89-real;120a-real'
+  XSL_CUDA_ARCHITECTURES: '75-virtual'
 
 jobs:
   linux:
@@ -126,7 +126,7 @@ jobs:
             '-S', '.', '-B', $env:XSL_WINDOWS_BUILD, '-G', 'Visual Studio 17 2022', '-A', 'x64', '-DXSL_VULKAN=ON',
             "-DXSL_CUDA=$env:XSL_WITH_CUDA", "-DCMAKE_CUDA_ARCHITECTURES=$env:XSL_CUDA_ARCHITECTURES")
           Invoke-Checked -Phase build -Program cmake -CommandArgs @(
-            '--build', $env:XSL_WINDOWS_BUILD, '--config', 'Release', '--parallel', '2')
+            '--build', $env:XSL_WINDOWS_BUILD, '--config', 'Release', '--parallel', '4')
           Invoke-Checked -Phase test -Program ctest -CommandArgs @(
             '--test-dir', $env:XSL_WINDOWS_BUILD, '-C', 'Release', '--output-on-failure')
 

@@ -22,6 +22,22 @@ jobs:
           cmake -S . -B build/macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DXSL_METAL=ON 2>&1 | tee "$RUNNER_TEMP/xsl-macos-configure.log"
           cmake --build build/macos --parallel 2 2>&1 | tee "$RUNNER_TEMP/xsl-macos-build.log"
+          python3 - <<'PYTHON' 2>&1 | tee "$RUNNER_TEMP/xsl-macos-startup.log"
+          import subprocess
+          import time
+
+          engine = 'build/macos/xsl-engine.app/Contents/MacOS/xsl-engine'
+          started = time.monotonic()
+          try:
+              result = subprocess.run([engine], input=b'', capture_output=True, timeout=90)
+              print(f'Engine exited {result.returncode} after {time.monotonic() - started:.2f} seconds')
+              print('stdout:', result.stdout.decode(errors='replace'))
+              print('stderr:', result.stderr.decode(errors='replace'))
+          except subprocess.TimeoutExpired as error:
+              print('Engine timed out after 90 seconds')
+              print('stdout:', (error.stdout or b'').decode(errors='replace'))
+              print('stderr:', (error.stderr or b'').decode(errors='replace'))
+          PYTHON
           ctest --test-dir build/macos --output-on-failure 2>&1 | tee "$RUNNER_TEMP/xsl-macos-test.log"
       - name: Package CPU and Metal
         shell: bash

@@ -4,7 +4,7 @@
 
 - Rename the plugin and Windows package to X-Speech Listen. Use the Listen signatures, datarefs and ABI v1 header for integrations.
 - Package Linux x86-64 with CPU and Vulkan. Add optional CUDA supplements for Windows and Linux from the same build.
-- Add a macOS arm64 build with CPU, embedded Metal shaders and Core Audio.
+- Add a macOS arm64 build with CPU, precompiled Metal shaders and Core Audio.
 
 - Offer the compact Fluid Speech Pro Q8_0 conversion from CrispASR and run its residual encoder block in transcribe.cpp. Existing FluidVoice Pro files remain loadable.
 - Align the settings window with X-Speech Speak. Wrap controls in narrow windows, show the active models path between the field and the buttons while editing, and support system clipboard shortcuts in the folder field.

@@ -19,6 +19,7 @@ ditto -x -k "$temporary/$name.zip" "$check"
 plugin="$check/X-Speech-Listen"
 app="$plugin/bin/xsl-engine.app"
 engine="$app/Contents/MacOS/xsl-engine"
+test -s "$app/Contents/Resources/default.metallib"
 verifier="$check/tools/xsl-check"
 for binary in "$plugin/64/mac.xpl" "$check/X-Speech-Listen-Diagnostic/64/mac.xpl" "$engine" "$verifier"; do
     test "$(lipo -archs "$binary")" = arm64

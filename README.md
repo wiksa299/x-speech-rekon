@@ -186,7 +186,7 @@ Select a Vulkan adapter under **Settings → Engine → Compute device** to try 
 
 For NVIDIA CUDA, download the optional `X-Speech-Listen-CUDA-<platform>-x86-64.zip` from the **same build** as your standard ZIP. Extract both archives into the same staging directory, then install `X-Speech-Listen` as usual. If Listen is already installed, merge the supplement's `X-Speech-Listen` folder into `Resources/plugins` and restart the engine. Select **CUDA · GPU name** in **Compute device**. The supplement contains the CUDA runtime and cuBLAS libraries. A compatible NVIDIA driver is required. The CI build targets Turing or newer NVIDIA GPUs and uses CUDA 12.9.
 
-On an Apple Silicon Mac, install the standard macOS ZIP and choose **Metal · GPU name** in **Compute device**. The Metal shaders are embedded in the helper. The **Engine** panel reports CPU fallback if the model cannot load on the selected GPU.
+On an Apple Silicon Mac, install the standard macOS ZIP and choose **Metal · GPU name** in **Compute device**. The helper bundle includes precompiled Metal shaders. The **Engine** panel reports CPU fallback if the model cannot load on the selected GPU.
 
 Nemotron 3.5 Streaming is available in Q4_K_M, Q6_K and Q8_0. It detects the language by default and can be set to English, French or Spanish. **Early decoding** starts transcription while PTT is held.
 
@@ -200,7 +200,7 @@ Reload the plugins to discover new catalog entries. A language registered under 
 
 On Linux, you need CMake 3.24 or later, Ninja, a C++17 compiler, and the development packages for libcurl and OpenSSL. On Windows, use the Visual Studio 2022 generator targeting x64. CMake fetches pinned dependencies into the build directory. Use `FETCHCONTENT_SOURCE_DIR_<NAME>` to point to a local copy of a dependency.
 
-On Apple Silicon, use the Xcode toolchain. Metal is enabled by default for a native arm64 build. `-DXSL_METAL=OFF` builds a CPU-only helper. The packaged helper executable is at `X-Speech-Listen/bin/xsl-engine.app/Contents/MacOS/xsl-engine`. Use `--compute metal` with `xsl-check` on a physical Mac to test a model on the GPU.
+On Apple Silicon, use the Xcode and Metal toolchains. Metal is enabled by default for a native arm64 build. `-DXSL_METAL=OFF` builds a CPU-only helper. The packaged helper executable is at `X-Speech-Listen/bin/xsl-engine.app/Contents/MacOS/xsl-engine`. Use `--compute metal` with `xsl-check` on a physical Mac to test a model on the GPU.
 
 ```sh
 cmake -S . -B build/dev -G Ninja -DCMAKE_BUILD_TYPE=Release

@@ -14,7 +14,11 @@
 #include <winhttp.h>
 #else
 #include <curl/curl.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#else
 #include <openssl/evp.h>
+#endif
 #endif
 
 namespace xsl {
@@ -36,6 +40,13 @@ struct Digest {
         return hash && BCryptHashData(hash, reinterpret_cast<PUCHAR>(data), ULONG(size), 0) == 0;
     }
     bool finish(unsigned char* out) { return hash && BCryptFinishHash(hash, out, 32, 0) == 0; }
+};
+#elif defined(__APPLE__)
+struct Digest {
+    CC_SHA256_CTX context{};
+    bool ready = CC_SHA256_Init(&context) == 1;
+    bool add(char* data, size_t size) { return ready && CC_SHA256_Update(&context, data, CC_LONG(size)) == 1; }
+    bool finish(unsigned char* out) { return ready && CC_SHA256_Final(out, &context) == 1; }
 };
 #else
 struct Digest {
@@ -238,8 +249,14 @@ bool get(const std::string& url, Transfer& transfer) {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
     if (!curl) return false;
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
-    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#ifdef __APPLE__
+    // The system libcurl on older macOS releases accepts the protocol bitmask.
+    if (curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, long(CURLPROTO_HTTPS)) != CURLE_OK ||
+        curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS, long(CURLPROTO_HTTPS)) != CURLE_OK) return false;
+#else
+    if (curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https") != CURLE_OK ||
+        curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https") != CURLE_OK) return false;
+#endif
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, 8L);
     curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);

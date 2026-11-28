@@ -1,0 +1,43 @@
+name: macOS arm64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/macos-metal]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure, build and test
+        shell: bash
+        run: |
+          cmake -S . -B build/macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DXSL_METAL=ON 2>&1 | tee "$RUNNER_TEMP/xsl-macos-configure.log"
+          cmake --build build/macos --parallel 2 2>&1 | tee "$RUNNER_TEMP/xsl-macos-build.log"
+          ctest --test-dir build/macos --output-on-failure 2>&1 | tee "$RUNNER_TEMP/xsl-macos-test.log"
+      - name: Package CPU and Metal
+        shell: bash
+        run: bash cmake/package-macos.sh build/macos 2>&1 | tee "$RUNNER_TEMP/xsl-macos-package.log"
+      - name: Upload macOS archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: X-Speech-Listen-macOS-arm64
+          path: |
+            dist/X-Speech-Listen-macOS-arm64.zip
+            dist/X-Speech-Listen-macOS-arm64.zip.sha256
+          if-no-files-found: error
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: listen-macos-build-logs
+          path: ${{ runner.temp }}/xsl-macos-*.log
+          if-no-files-found: ignore

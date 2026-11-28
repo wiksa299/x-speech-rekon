@@ -12,6 +12,9 @@ $engineFolder = Join-Path $stage 'X-Speech-Listen/bin'
 if ($RequireVulkan -and !(Get-ChildItem $engineFolder -Filter '*ggml-vulkan.dll')) {
     throw 'Expected the Vulkan backend module'
 }
+if (Get-ChildItem $engineFolder -File | Where-Object Name -Match '^(ggml-cuda|cu(?:dart|blas))') {
+    throw 'CUDA files must be confined to the optional supplement'
+}
 $cpuBackends = Get-ChildItem $engineFolder -Filter '*ggml-cpu-*.dll'
 if (-not ($cpuBackends.Name -match 'x64\.dll$') -or -not ($cpuBackends.Name -match 'haswell\.dll$')) {
     throw 'Expected both baseline and AVX2 CPU backends'
@@ -31,6 +34,9 @@ foreach ($file in $files) {
     }
     if ($file -notmatch 'ggml-vulkan\.dll$' -and $info -match '(?i)\bvulkan-1\.dll\b') {
         throw "Vulkan must remain an optional dependency at $file"
+    }
+    if ($info -match '(?i)\b(?:ggml-cuda|nvcuda|cu(?:dart|blas))[\w.-]*\.dll\b') {
+        throw "CUDA must remain an optional dependency at $file"
     }
     if ($file.EndsWith('.xpl')) {
         $exports = & $dumpbin.FullName /exports $binary

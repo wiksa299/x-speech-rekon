@@ -1,40 +1,92 @@
-name: Windows x86-64
+name: Windows and Linux x86-64
 
 on:
   workflow_dispatch:
     inputs:
+      cuda:
+        description: Build optional CUDA supplements for Windows and Linux
+        type: boolean
+        default: false
       full_catalog:
         description: Download and test every catalog model variant
         type: boolean
         default: false
   push:
-    branches: [main]
+    branches: [ci/macos-metal]
   pull_request:
     branches: [main]
 
 permissions:
   contents: read
 
+env:
+  XSL_CUDA_ARCHITECTURES: '75-virtual;86-real;89-real;120a-real'
+
 jobs:
   linux:
+    if: github.ref != 'refs/heads/ci/macos-metal'
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev libvulkan-dev glslc spirv-headers zip unzip
+      - name: Install CUDA Toolkit
+        if: (inputs.cuda || github.ref == 'refs/heads/ci/macos-metal')
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '12.9.1'
+          method: network
+          sub-packages: '["nvcc", "cudart-dev", "cccl"]'
+          non-cuda-sub-packages: '["libcublas-dev"]'
+          use-github-cache: false
       - name: Configure and test
+        env:
+          XSL_WITH_CUDA: ${{ (inputs.cuda || github.ref == 'refs/heads/ci/macos-metal') && 'ON' || 'OFF' }}
         run: |
-          cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DXSL_VULKAN=ON -DGGML_CPU_ALL_VARIANTS=ON -DXSL_CUDA="$XSL_WITH_CUDA" \
+            -DCMAKE_CUDA_ARCHITECTURES="$XSL_CUDA_ARCHITECTURES"
           cmake --build build/linux --parallel 2
           ctest --test-dir build/linux --output-on-failure
+      - name: Package Linux CPU and Vulkan
+        run: bash cmake/package-linux.sh build/linux
+      - name: Package Linux CUDA supplement
+        if: (inputs.cuda || github.ref == 'refs/heads/ci/macos-metal')
+        run: bash cmake/package-linux.sh build/linux cuda
+      - name: Upload Linux installable archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: X-Speech-Listen-Linux-x86-64
+          path: |
+            dist/X-Speech-Listen-Linux-x86-64.zip
+            dist/X-Speech-Listen-Linux-x86-64.zip.sha256
+          if-no-files-found: error
+      - name: Upload Linux CUDA supplement and checksum
+        if: (inputs.cuda || github.ref == 'refs/heads/ci/macos-metal')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: X-Speech-Listen-CUDA-Linux-x86-64
+          path: |
+            dist/X-Speech-Listen-CUDA-Linux-x86-64.zip
+            dist/X-Speech-Listen-CUDA-Linux-x86-64.zip.sha256
+          if-no-files-found: error
 
   windows:
     runs-on: windows-2022
-    timeout-minutes: 70
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install CUDA Toolkit
+        if: (inputs.cuda || github.ref == 'refs/heads/ci/macos-metal')
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: '12.9.1'
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+          use-github-cache: false
       - name: Install pinned Vulkan SDK
         shell: pwsh
         run: |
@@ -52,6 +104,8 @@ jobs:
           "XSL_WINDOWS_BUILD=$env:RUNNER_TEMP\xv" >> $env:GITHUB_ENV
       - name: Configure, build and test
         shell: pwsh
+        env:
+          XSL_WITH_CUDA: ${{ (inputs.cuda || github.ref == 'refs/heads/ci/macos-metal') && 'ON' || 'OFF' }}
         run: |
           function Invoke-Checked {
             param([string]$Phase, [string]$Program, [string[]]$CommandArgs)
@@ -68,7 +122,8 @@ jobs:
             }
           }
           Invoke-Checked -Phase configure -Program cmake -CommandArgs @(
-            '-S', '.', '-B', $env:XSL_WINDOWS_BUILD, '-G', 'Visual Studio 17 2022', '-A', 'x64', '-DXSL_VULKAN=ON')
+            '-S', '.', '-B', $env:XSL_WINDOWS_BUILD, '-G', 'Visual Studio 17 2022', '-A', 'x64', '-DXSL_VULKAN=ON',
+            "-DXSL_CUDA=$env:XSL_WITH_CUDA", "-DCMAKE_CUDA_ARCHITECTURES=$env:XSL_CUDA_ARCHITECTURES")
           Invoke-Checked -Phase build -Program cmake -CommandArgs @(
             '--build', $env:XSL_WINDOWS_BUILD, '--config', 'Release', '--parallel', '2')
           Invoke-Checked -Phase test -Program ctest -CommandArgs @(
@@ -101,3 +156,26 @@ jobs:
             dist/X-Speech-Listen-Windows-x86-64.zip
             dist/X-Speech-Listen-Windows-x86-64.zip.sha256
           if-no-files-found: error
+      - name: Package Windows CUDA supplement
+        if: (inputs.cuda || github.ref == 'refs/heads/ci/macos-metal')
+        shell: pwsh
+        run: |
+          cmake --install $env:XSL_WINDOWS_BUILD --config Release --prefix dist/cuda --component xsl-cuda
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\cmake\package-cuda-windows.ps1
+      - name: Upload Windows CUDA supplement and checksum
+        if: (inputs.cuda || github.ref == 'refs/heads/ci/macos-metal')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: X-Speech-Listen-CUDA-Windows-x86-64
+          path: |
+            dist/X-Speech-Listen-CUDA-Windows-x86-64.zip
+            dist/X-Speech-Listen-CUDA-Windows-x86-64.zip.sha256
+          if-no-files-found: error
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: listen-windows-build-logs
+          path: ${{ runner.temp }}/xsl-*.log
+          if-no-files-found: ignore

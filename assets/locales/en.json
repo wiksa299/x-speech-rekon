@@ -217,6 +217,8 @@
   "vocabulary_unsupported": "Vocabulary unsupported",
   "vocabulary_weight": "Weight",
   "vulkan_unavailable": "Vulkan unavailable",
+  "cuda_unavailable": "CUDA unavailable",
+  "metal_unavailable": "Metal unavailable",
   "waiting_for_a_file": "Waiting for a file…",
   "waiting_for_audio": "Waiting for audio",
   "wav_file": "WAV file",

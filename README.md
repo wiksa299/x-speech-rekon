@@ -1,12 +1,12 @@
 # X‑Speech Listen
 
-Add local push-to-talk speech recognition to your X-Plane plugin through a native C API. X‑Speech Listen is a shared speech recognition service for X‑Plane 12.4.4 or later. It runs Moonshine Small Streaming, Parakeet v2 or v3, Fluid Speech Mini and Pro, and Nemotron 3.5 Streaming on the user's machine. The Windows x64 beta runs on the CPU by default and offers Vulkan on compatible GPUs.
+Add local push-to-talk speech recognition to your X-Plane plugin through a native C API. X‑Speech Listen is a shared speech recognition service for X‑Plane 12.4.4 or later. It runs Moonshine Small Streaming, Parakeet v2 or v3, Fluid Speech Mini and Pro, and Nemotron 3.5 Streaming on the user's machine. Listen uses the CPU by default. The Windows and Linux x86-64 builds offer Vulkan on compatible GPUs. The macOS arm64 build offers Metal on Apple Silicon.
 
-[Install on Windows](#install-and-test-on-windows) · [Integrate with your plugin](#integrate-with-your-x-plane-plugin) · [Build from source](#build-and-test-without-the-simulator) · [Release notes](CHANGELOG.md)
+[Install](#install-and-test) · [Integrate with your plugin](#integrate-with-your-x-plane-plugin) · [Build from source](#build-and-test-without-the-simulator) · [Release notes](CHANGELOG.md)
 
-## Install and test on Windows
+## Install and test
 
-Download the Windows x64 ZIP and its SHA‑256 file from **Artifacts** on a successful **Windows x86-64** run on the main branch. Choose a model to download after installation, or point Listen to the models you already have.
+Download your ZIP and its SHA‑256 file from **Artifacts** on the main branch. The **Windows and Linux x86-64** workflow builds for Windows and for Ubuntu 24.04 or compatible Linux distributions. The **macOS arm64** workflow builds for Apple Silicon with macOS 12 or later as the deployment target. The macOS CI package uses ad hoc signatures. Gatekeeper and real microphone access still need validation in X-Plane on a Mac.
 
 1. Close X‑Plane and extract `X-Speech-Listen` into `Resources/plugins`. To reuse existing models, select their folder in Settings. Extract `X-Speech-Listen-Diagnostic` alongside Listen to try the reference client.
 2. Start X‑Plane and open **Plugins → X-Speech Listen → Settings**. In **Models folder**, click **Browse…** or enter the full path to an existing folder and click **Apply**. Select a model such as Parakeet v3. Listen preselects **Q6_K** when available. **Download** appears if that variant is missing from the models folder. Select **Use this model** when the variant is available.
@@ -17,7 +17,7 @@ For English-only recognition, select **Parakeet v2**. Q4_K_M, Q6_K and Q8_0 are 
 
 ## Integrate with your X-Plane plugin
 
-Include [`xspeech_listen.h`](include/xspeech_listen.h), which defines C ABI v1 and ships in the Windows ZIP. Install the provider alongside your plugin and discover it by its `wiksa.x-speech-listen` signature. Your plugin owns its push-to-talk command and chooses how to interpret the transcript. The provider opens the microphone for one accepted request at a time and sends the result only to the client that started that session.
+Include [`xspeech_listen.h`](include/xspeech_listen.h), which defines C ABI v1 and ships in the standard ZIP. Install the provider alongside your plugin and discover it by its `wiksa.x-speech-listen` signature. Your plugin owns its push-to-talk command and chooses how to interpret the transcript. The provider opens the microphone for one accepted request at a time and sends the result only to the client that started that session.
 
 ### Minimal C client
 
@@ -162,7 +162,7 @@ Use **Activity** to see which plugins are subscribed and inspect the 12 most rec
 
 Open **Diagnostics → Copy diagnostics** for versions, engine and model state, microphone, requested and effective compute devices, settings storage, and up to eight recent incidents. The report contains technical information only. X‑Speech Listen entries in `Log.txt` also record status codes and timings.
 
-The **Engine** panel shows the helper's status, the inference engine name and any known reason for a failure. **Suspend** stops it for the current plugin session. **Enable engine** persists across simulator sessions. **Restart engine** restarts the helper while retaining the active profile, subscriptions and activity history. The CPU and Vulkan selector is in the same panel. For CPU inference with `transcribe.cpp`, the thread setting takes effect the next time the engine starts.
+The **Engine** panel shows the helper's status, the inference engine name and any known reason for a failure. **Suspend** stops it for the current plugin session. **Enable engine** persists across simulator sessions. **Restart engine** restarts the helper while retaining the active profile, subscriptions and activity history. The compute selector lists CPU and detected Vulkan, CUDA or Metal devices. For CPU inference with `transcribe.cpp`, the thread setting takes effect the next time the engine starts.
 
 The **Models** panel shows the model's load state and identifies the model in memory. The description below the selector lists the selected model's languages and features and shows a RAM estimate for its quantization. These estimates use peak RAM measurements of the catalog files in a Linux CPU benchmark. **Use this model** appears when you select a different model, quantization or available model file. Load and unload policy changes apply automatically. The **Inactivity (minutes)** slider appears with **After inactivity** and applies the selected delay when you release the slider. If a newly selected model fails to load, the provider can restore the last model that loaded successfully, including after restarting X‑Plane.
 
@@ -184,6 +184,10 @@ Set **Monitoring volume** under **Settings → Microphone**. It ranges from 0 to
 
 Select a Vulkan adapter under **Settings → Engine → Compute device** to try GPU inference. The setting applies automatically. The **Engine** panel shows the effective device when it differs from the selection, including CPU fallback. A compatible graphics driver provides the Vulkan runtime.
 
+For NVIDIA CUDA, download the optional `X-Speech-Listen-CUDA-<platform>-x86-64.zip` from the **same build** as your standard ZIP. Extract both archives into the same staging directory, then install `X-Speech-Listen` as usual. If Listen is already installed, merge the supplement's `X-Speech-Listen` folder into `Resources/plugins` and restart the engine. Select **CUDA · GPU name** in **Compute device**. The supplement contains the CUDA runtime and cuBLAS libraries. A compatible NVIDIA driver is required. The CI build targets Turing or newer NVIDIA GPUs and uses CUDA 12.9.
+
+On an Apple Silicon Mac, install the standard macOS ZIP and choose **Metal · GPU name** in **Compute device**. The Metal shaders are embedded in the helper. The **Engine** panel reports CPU fallback if the model cannot load on the selected GPU.
+
 Nemotron 3.5 Streaming is available in Q4_K_M, Q6_K and Q8_0. It detects the language by default and can be set to English, French or Spanish. **Early decoding** starts transcription while PTT is held.
 
 ## Add an interface language
@@ -195,6 +199,8 @@ Reload the plugins to discover new catalog entries. A language registered under 
 ## Build and test without the simulator
 
 On Linux, you need CMake 3.24 or later, Ninja, a C++17 compiler, and the development packages for libcurl and OpenSSL. On Windows, use the Visual Studio 2022 generator targeting x64. CMake fetches pinned dependencies into the build directory. Use `FETCHCONTENT_SOURCE_DIR_<NAME>` to point to a local copy of a dependency.
+
+On Apple Silicon, use the Xcode toolchain. Metal is enabled by default for a native arm64 build. `-DXSL_METAL=OFF` builds a CPU-only helper. The packaged helper executable is at `X-Speech-Listen/bin/xsl-engine.app/Contents/MacOS/xsl-engine`. Use `--compute metal` with `xsl-check` on a physical Mac to test a model on the GPU.
 
 ```sh
 cmake -S . -B build/dev -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -214,6 +220,8 @@ build/dev/xsl-check --engine build/dev/xsl-engine --catalog assets/catalog.json 
 Add `-DXSL_TEST_MODELS=/path/to/models` when configuring CMake to include that test in CTest. Use `--mic --profile parakeet-tdt-0.6b-v3/Q8_0` to test a real microphone. The other tests run without a microphone or X‑Plane. The Windows build uses native file dialogs and the system clipboard. On Linux, the WAV picker uses Zenity or KDialog and copying diagnostics uses `wl-copy` on Wayland or `xclip` on X11, when available.
 
 On an AVX2-capable Linux development machine, the tested configuration uses `-DXSL_LINUX_AVX2=ON`. Build with `-DXSL_VULKAN=ON` and provide Vulkan headers, the loader library, `glslc` and the SPIRV-Headers CMake package. Pass `--compute vulkan` to `xsl-check` to test the first detected adapter. The Windows ZIP automatically selects a compatible ggml CPU backend. The generic backend can exceed the transcription time limits on slower processors.
+
+To build the CUDA supplement, enable `-DXSL_CUDA=ON` with the CUDA Toolkit installed on the build machine. Install the `xsl` component for the standard package and the `xsl-cuda` component separately for the supplement. The workflow dispatch input **cuda** builds both matching artifacts on each operating system. Pass `--compute cuda` to `xsl-check` to test the first detected CUDA adapter. For example, run a WAV through Parakeet v2 with `--profile parakeet-tdt-0.6b-v2/Q8_0 --compute cuda`.
 
 ## License
 

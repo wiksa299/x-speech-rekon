@@ -157,6 +157,8 @@ const Json* Provider::selected_entry() const {
 std::string Provider::compute_label(const std::string& id) const {
     if (id == "cpu") return "CPU";
     for (const auto& device : compute_devices_) if (device.at("id") == id) return device.at("label");
+    if (id.compare(0, 5, "cuda/") == 0) return tr("cuda_unavailable");
+    if (id.compare(0, 6, "metal/") == 0) return tr("metal_unavailable");
     return tr("vulkan_unavailable");
 }
 
@@ -508,7 +510,7 @@ void Provider::draw_models_folder() {
     ImGui::BeginDisabled(folder_draft_.empty() || folder_draft_ == active_path);
     if (ImGui::Button(ui_label("apply_models_folder"))) change_models_folder(folder_draft_, true);
     ImGui::EndDisabled();
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (next_action_button(ui_label("browse"))) {
         folder_picker_failed_ = !file_request(browse_ticket_, {{"type", "browse"}}, 10min);
     }

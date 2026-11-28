@@ -17,7 +17,11 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
 extern char** environ;
+#endif
 #endif
 
 namespace xsl {
@@ -134,11 +138,20 @@ void Process::Impl::terminate() {
 }
 
 #else
+static bool pipe_cloexec(int (&ends)[2]) {
+#ifdef __APPLE__
+    return pipe(ends) == 0 && fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 &&
+           fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0;
+#else
+    return pipe2(ends, O_CLOEXEC) == 0;
+#endif
+}
+
 bool Process::Impl::spawn() {
     int input[2] = {-1, -1};
     int output[2] = {-1, -1};
     bool success = false;
-    if (pipe2(input, O_CLOEXEC) == 0 && pipe2(output, O_CLOEXEC) == 0) {
+    if (pipe_cloexec(input) && pipe_cloexec(output)) {
         posix_spawn_file_actions_t actions;
         if (posix_spawn_file_actions_init(&actions) == 0) {
             auto executable = path.string();
@@ -147,7 +160,12 @@ bool Process::Impl::spawn() {
                 posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO) == 0 &&
                 posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0) {
                 pid_t pid = -1;
-                if (posix_spawn(&pid, executable.c_str(), &actions, nullptr, args, environ) == 0) {
+#ifdef __APPLE__
+                auto* environment = *_NSGetEnviron();
+#else
+                auto* environment = environ;
+#endif
+                if (posix_spawn(&pid, executable.c_str(), &actions, nullptr, args, environment) == 0) {
                     child = pid;
                     to_engine = std::exchange(input[1], no_pipe);
                     from_engine = std::exchange(output[0], no_pipe);

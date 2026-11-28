@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -26,16 +27,30 @@ public:
     ~Engine() { unload(); }
 
     int run() {
+        static constexpr struct {
+            std::string_view kind;
+            const char* label;
+            transcribe_backend_request request;
+        } backends[] = {
+            {"vulkan", "Vulkan", TRANSCRIBE_BACKEND_VULKAN},
+            {"cuda", "CUDA", TRANSCRIBE_BACKEND_CUDA},
+            {"metal", "Metal", TRANSCRIBE_BACKEND_METAL},
+        };
         Json devices = Json::array();
         for (int i = 0; i < transcribe_device_count(); ++i) {
             const auto device = transcribe_device_get(i);
             transcribe_device_info info{};
             transcribe_device_info_init(&info);
-            if (transcribe_device_get_info(device, &info) != TRANSCRIBE_OK || !info.kind ||
-                std::string_view(info.kind) != "vulkan" || info.device_type == TRANSCRIBE_DEVICE_TYPE_CPU) continue;
-            const auto id = std::string("vulkan/") + (info.device_id && *info.device_id ? info.device_id : info.name);
-            const auto label = std::string("Vulkan · ") + (info.description && *info.description ? info.description : info.name);
-            vulkan_devices_.emplace(id, ComputeDevice{device, label});
+            if (transcribe_device_get_info(device, &info) != TRANSCRIBE_OK || !info.kind || !info.name || !*info.name ||
+                info.device_type == TRANSCRIBE_DEVICE_TYPE_CPU) continue;
+            const auto backend = std::find_if(std::begin(backends), std::end(backends),
+                [&](const auto& item) { return item.kind == info.kind; });
+            if (backend == std::end(backends)) continue;
+            const auto id = std::string(backend->kind) + "/" +
+                (info.device_id && *info.device_id ? info.device_id : info.name);
+            const auto label = std::string(backend->label) + " · " +
+                (info.description && *info.description ? info.description : info.name);
+            gpu_devices_.emplace(id, ComputeDevice{device, label, backend->request});
             devices.push_back({{"id", id}, {"label", label}});
         }
         Json hello = {{"type", "hello"}, {"protocol", 1}, {"version", transcribe_version()},
@@ -182,9 +197,9 @@ private:
         transcribe_model_load_params params{};
         transcribe_model_load_params_init(&params);
         transcribe_model* candidate = nullptr;
-        const auto gpu = vulkan_devices_.find(requested_compute_);
-        if (gpu != vulkan_devices_.end()) {
-            params.backend = TRANSCRIBE_BACKEND_VULKAN;
+        const auto gpu = gpu_devices_.find(requested_compute_);
+        if (gpu != gpu_devices_.end()) {
+            params.backend = gpu->second.backend;
             params.device = gpu->second.handle;
             if (transcribe_model_load_file(inference_path.c_str(), &params, &candidate) == TRANSCRIBE_OK)
                 actual_compute_ = gpu->second.label;
@@ -386,8 +401,9 @@ private:
     struct ComputeDevice {
         transcribe_device_t handle;
         std::string label;
+        transcribe_backend_request backend;
     };
-    std::map<std::string, ComputeDevice> vulkan_devices_;
+    std::map<std::string, ComputeDevice> gpu_devices_;
     FluidWeights fluid_weights_;
     std::unique_ptr<transcribe_model, decltype(&transcribe_model_free)> model_{nullptr, transcribe_model_free};
     std::string path_, sha256_, model_id_;

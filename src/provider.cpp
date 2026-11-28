@@ -25,6 +25,8 @@ fs::path plugin_root() {
 fs::path engine_path(const fs::path& root) {
 #ifdef _WIN32
     return root / "bin" / "xsl-engine.exe";
+#elif defined(__APPLE__)
+    return root / "bin" / "xsl-engine.app" / "Contents" / "MacOS" / "xsl-engine";
 #else
     return root / "bin" / "xsl-engine";
 #endif

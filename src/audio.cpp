@@ -17,6 +17,8 @@ public:
     AudioContext() {
 #ifdef _WIN32
         ma_backend backends[] = {ma_backend_wasapi};
+#elif defined(__APPLE__)
+        ma_backend backends[] = {ma_backend_coreaudio};
 #else
         ma_backend backends[] = {ma_backend_pulseaudio, ma_backend_alsa};
 #endif

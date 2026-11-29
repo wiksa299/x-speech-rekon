@@ -4,5 +4,4 @@
 /PLAN.md
 /docs/mockups/mockup-*.html
 *.gguf
-ggml-small.en-q8_0.bin
 *.part

@@ -1262,10 +1262,7 @@ index d3ac9146..a4310e5f 100644
      // Identification + special token ids. -1 if the corresponding key
      // was absent from the GGUF.
      const std::string & model_type() const { return model_; }
-@@ -262,6 +267,14 @@ class Tokenizer {
-     //   RawBytes         - concatenate token bytes verbatim (legacy
-     //                      whisper.cpp .bin tiktoken-style vocab,
-     //                      where tokens are already raw UTF-8 bytes)
+@@ -265,3 +270,11 @@ class Tokenizer {
 +    using SentencePieceLookup = std::unordered_map<std::string, int32_t>;
 +    int32_t                  prepare_sentencepiece_lookup(int lo, int hi, SentencePieceLookup & pieces) const;
 +    static transcribe_status encode_sentencepiece_with_lookup(const std::string &         text,

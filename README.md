@@ -13,7 +13,7 @@ Download your ZIP and its SHA‑256 file from **Artifacts** on the main branch. 
 3. Open **Test**. Try **Test the built-in recording** or **Choose a WAV file…** with a recording of up to 30 seconds. Use **Hold to talk** to test your microphone. Results appear under **Transcript**.
 4. To test inter-plugin PTT with the diagnostic client, bind `xspeech_listen/diagnostic/ptt` in X‑Plane. Open its diagnostic window, hold the binding while speaking, and release it to see the transcript and model identity.
 
-For English-only recognition, select **Parakeet v2**. Q4_K_M, Q6_K and Q8_0 are available. The built-in recording is in English even when the interface uses French or Spanish.
+For English-only recognition, select **Parakeet v2**. Q4_K_M, Q6_K and Q8_0 are available. The built-in test uses English for English-only models. For multilingual models, it uses French or Spanish when X‑Plane uses that language and English otherwise. A language selected explicitly for Nemotron takes precedence.
 
 ## Integrate with your X-Plane plugin
 
@@ -223,13 +223,11 @@ Open **Settings → Microphone → Configure microphone…**. Pick an input or f
 
 Under **Settings → Interface language**, choose **Follow X-Plane** (default) or select a language by name. Listen ships English, French and Spanish. The provider and Diagnostic menus and panels switch immediately, including during a PTT session. The choice is saved in X-Plane’s preferences. Recognition language and the built-in test recording keep their own selection rules.
 
-Listen saves preferences in a separate process, even with recognition disabled. Diagnostics reports save failures. On exit, Listen gives a pending save up to 350 ms to finish before cancelling the writer. The last complete preferences file remains usable if the latest changes could not be saved.
-
 Use **Activity** to see which plugins are subscribed and inspect the 12 most recent requests. For a microphone request, wait for **Listening · Audio received** before speaking. It appears only when the provider receives confirmation of the first audio block. Activity and Diagnostics show the delay from PTT acceptance to the first PCM block. They also show the time from PCM to the X‑Plane confirmation when a confirmation was delivered. Activity distinguishes a release before the first PCM block from a block whose confirmation arrived after release. WAV tests start at transcription. The cards also show the raw transcript, model, quantization, vocabulary status and time to result after release or WAV start. The history is kept in memory for the lifetime of the provider.
 
 Open **Diagnostics → Copy diagnostics** for versions, engine and model state, microphone, requested and effective compute devices, settings storage, and up to eight recent incidents. The report contains technical information only. X‑Speech Listen entries in `Log.txt` also record status codes and timings.
 
-Listen saves confirmed changes in the background to `x-speech-listen.json`. **Settings storage** in Diagnostics shows when a save is in progress or needs a retry. If model identification finishes during a PTT, Listen saves the confirmed selection and applies it after the take. The last working model remains available for recovery. On a normal shutdown, Listen waits for the latest queued save.
+Listen saves confirmed changes to `x-speech-listen.json` in a separate process, even when recognition is disabled. **Settings storage** in Diagnostics shows when a save is in progress or needs a retry. If model identification finishes during a PTT, Listen saves the confirmed selection and applies it after the take. The last working model remains available for recovery. On shutdown, Listen gives the latest queued save up to 350 ms to complete before cancelling the writer. An interrupted write leaves the last complete preferences file available.
 
 The **Engine** panel shows the helper's status, the inference engine name and any known reason for a failure. The **Engine enabled** or **Engine disabled** button toggles the saved engine state across simulator sessions. **Suspend** stops it for the current plugin session. **Restart engine** restarts the helper while retaining the active profile, subscriptions and activity history. It is also available during model preload. If a preload stalls for 60 seconds, Listen restarts the helper and loads that model on the next use. The saved preload preference is kept. The reason appears in Diagnostics until you reselect the model or restart the engine. The compute selector lists CPU and detected Vulkan or Metal devices. In CPU mode, the selected number of threads applies from the next transcription without restarting the engine or reloading a loaded model.
 
@@ -304,6 +302,6 @@ X‑Speech Listen's source code is available under the MIT license. Dependencies
 
 ## Author
 
-Created and maintained by **wiksa**.
+Created and maintained by wiksa.
 
-Codex prompted by wiksa
+Development assisted by OpenAI Codex.

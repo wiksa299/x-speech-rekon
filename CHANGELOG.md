@@ -1,5 +1,12 @@
 # X-Speech Listen changelog
 
+## Unreleased
+
+- Apply the CPU thread setting from the next transcription without restarting the engine or reloading a loaded model.
+- Show a green or red button for the saved engine state, with a separate suspend control.
+- Use numbered decoding path buttons and place lexical bias, weight and reset on one row when space permits. Show early decoding for streaming models.
+- Display resident RAM and GPU memory with the value beside its label. Keep the resource class in model descriptions and show live memory readings in Engine and Diagnostics.
+
 ## 0.1.0-beta.3
 
 - Document inter-plugin status and recovery, and add compile-time checks for the published C ABI v1.

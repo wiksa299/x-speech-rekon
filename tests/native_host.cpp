@@ -592,7 +592,7 @@ int main(int argc, char** argv) {
             wait([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "original model ready");
             draw(1);
             draw(1);
-            click(80, 488); // Use this model.
+            click(80, 454); // Use this model.
             wait([&] { return read_trace().find("\nreplacement.gguf\n") != std::string::npos; }, "replacement identification requested");
             require(provider_request(XSL_SUBSCRIBE).status == XSL_OK, "subscribe to recognition");
             const auto take = provider_request();
@@ -749,9 +749,9 @@ int main(int argc, char** argv) {
             settings_window.bottom = settings_window.top - 1800;
             draw(1);
             draw(1);
-            click(80, 1382);
+            click(80, 924);
             draw(1);
-            click(100, 1493); // Français in the expanded interface-language selector.
+            click(100, 1035); // Français in the expanded interface-language selector.
             require(menu_labels[1] == "Réglages" && menu_labels[2] == "Afficher le diagnostic", "manual override reaches both plugins");
             language = xplm_Language_English;
             draw(1);
@@ -761,6 +761,21 @@ int main(int argc, char** argv) {
             require(provider_request(XSL_PTT_END, session.session).status == XSL_OK, "release original PTT");
             until([&] { return delivered_session == session.session; }, "original subscriber received the result");
             require(delivered_text == "Heading select." && delivered_language == "en", "transcript and ASR language preserved");
+            click(255, 28); // Activity.
+            vertices = 0;
+            draw(1);
+            const auto collapsed_card = vertices;
+            click(49, 122);
+            vertices = 0;
+            draw(1);
+            require(vertices > collapsed_card, "expanding the request draws recognition and timing details");
+
+            click(125, 28); // Microphone.
+            click(80, 398); // Start the guided test.
+            require(read_dataref(XSL_DATAREF_PTT_BUSY), "Microphone tab can start the guided test");
+            click(255, 28); // Leave Microphone with the capture active.
+            require(!read_dataref(XSL_DATAREF_PTT_BUSY), "switching tabs cancels the guided test");
+            until([] { return read_dataref(XSL_DATAREF_SERVICE_READY); }, "guided test cancellation drained");
             for (int id : {2, 1}) {
                 AsPlugin as(id);
                 plugins[id].disable();
@@ -813,8 +828,8 @@ int main(int argc, char** argv) {
         auto& provider_window = plugins[1].window;
         const int default_right = provider_window.right;
         const int default_bottom = provider_window.bottom;
-        require(default_right - provider_window.left == 660 && provider_window.top - default_bottom == 610 &&
-                settings_min_width == 480, "settings use the same initial and minimum sizes as X-Speech Speak");
+        require(default_right - provider_window.left == 720 && provider_window.top - default_bottom == 610 &&
+                settings_min_width == 480, "settings open at 720 by 610 and can shrink to 480 wide");
         provider_window.right = provider_window.left + settings_min_width;
         provider_window.bottom = provider_window.top - 460;
         draw(1);
@@ -822,7 +837,7 @@ int main(int argc, char** argv) {
         require(menu_labels[1] == "Ajustes" && menu_labels[2] == "Mostrar diagnóstico", "menus follow simulator language");
         language = xplm_Language_English;
         draw(1);
-        click(172, 28);
+        click(252, 28);
         vertices = 0;
         draw(1);
         const int empty_activity = vertices;
@@ -837,7 +852,7 @@ int main(int argc, char** argv) {
         vertices = 0;
         draw(1);
         require(vertices > empty_activity, "Activity displays rejected requests");
-        click(248, 28);
+        click(327, 28);
         draw(1);
         click(93, 68);
         const auto copy_deadline = Clock::now() + 2s;
@@ -862,7 +877,7 @@ int main(int argc, char** argv) {
                 !read_dataref(XSL_DATAREF_PTT_BUSY), "idle after restart");
         provider_window.right = provider_window.left + 560;
         provider_window.bottom = provider_window.top - 460;
-        click(172, 28);
+        click(252, 28);
         draw(1);
         vertices = 0;
         draw(1);
@@ -872,7 +887,7 @@ int main(int argc, char** argv) {
         provider_window.right = default_right;
         provider_window.bottom = provider_window.top - 838;
         click(48, 28);
-        click(100, 723); // Models folder text field.
+        click(100, 688); // Models folder text field.
         draw(1);
         const auto window_id = reinterpret_cast<XPLMWindowID>(&provider_window);
         require(keyboard_window == window_id, "models folder field captures keyboard focus");
@@ -899,11 +914,11 @@ int main(int argc, char** argv) {
         draw_while_pasting();
         std::ofstream(clipboard) << "Discard this text after switching tabs";
         paste();
-        click(172, 28); // Switch tabs before the clipboard tool returns.
+        click(252, 28); // Switch tabs before the clipboard tool returns.
         draw_while_pasting();
         require(!keyboard_window, "switching tabs releases keyboard focus");
         click(48, 28);
-        click(100, 723); // Field has the same position while the draft differs.
+        click(100, 688); // Field has the same position while the draft differs.
         key(0, xplm_ControlFlag | xplm_DownFlag, 'A');
         draw(1);
         key(0, xplm_UpFlag, 'A');
@@ -921,7 +936,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(10ms);
         } while (Clock::now() < copy_field_deadline);
         require(copied_path == model_folder.u8string(), "folder clipboard preserves Unicode and ignores a paste after focus loss");
-        click(52, 782); // Apply is below the active path shown while editing.
+        click(52, 756); // Apply is below the active path shown while editing.
         draw(1);
         require(!keyboard_window, "applying models folder releases keyboard focus");
         const auto wait_for_folder = [&](const fs::path& expected) {
@@ -935,7 +950,7 @@ int main(int argc, char** argv) {
             require(false, "models folder preference saved");
         };
         wait_for_folder(model_folder);
-        click(201, 760); // Use default on Linux, where Browse is absent.
+        click(201, 728); // Use default on Linux, where Browse is absent.
         wait_for_folder(root / "models");
 
         click(180, 111); // Suspend.

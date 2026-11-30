@@ -43,7 +43,7 @@ Provider::Provider() : root_(plugin_root()), preferences_(preferences_path()),
     writer_(preferences_, engine_path(root_)), engine_(engine_path(root_)),
     broker_([&](const Json& command) { return engine_.send(command); },
             [&](const Delivery& delivery) { pending_events_.push_back(delivery); }),
-    window_([&] { draw(); }, 660, 610, root_ / "NotoSans-Regular.ttf", xplm_WindowDecorationRoundRectangle, true, 480) {
+    window_([&] { draw(); }, 720, 610, root_ / "NotoSans-Regular.ttf", xplm_WindowDecorationRoundRectangle, true, 480) {
     load_catalog();
     initialize_interface(false);
     available_cpu_threads_ = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
@@ -302,7 +302,7 @@ bool Provider::receive_engine() {
 float Provider::tick() {
     refresh_language();
     const auto now = Clock::now();
-    if (microphone_panel_open_ && !window_.visible()) close_microphone_panel();
+    if (microphone_page_active_ && !window_.visible()) leave_microphone_page();
     for (auto it = subscribers_.begin(); it != subscribers_.end();) {
         if (!XPLMIsPluginEnabled(it->first) || plugin_string(it->first, true) != it->second.second) {
             broker_.forget(it->first, now);

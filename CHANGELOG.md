@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Give Microphone its own tab with the guided input check, playback, monitoring and in-flight indicator settings.
+- Align the model and engine selectors, and show setting help on the label.
+- Use expandable activity cards with a transcript preview and separate recognition and timing details.
 - Apply the CPU thread setting from the next transcription without restarting the engine or reloading a loaded model.
 - Show a green or red button for the saved engine state, with a separate suspend control.
 - Use numbered decoding path buttons and place lexical bias, weight and reset on one row when space permits. Show early decoding for streaming models.

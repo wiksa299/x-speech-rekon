@@ -69,7 +69,7 @@ void Provider::draw_model_heading() {
     const auto& active = broker_.settings().profile;
     const auto state = broker_.model_state();
     if (state == XSL_MODEL_READY) {
-        const auto status = std::string(tr("model_loaded")) + " · " + model_label(active.id) + " · " + active.quant;
+        const auto status = std::string(tr("model_loaded")) + " · " + model_label(active.id) + " " + active.quant;
         status_heading(window_, tr("models"), status.c_str(), green_text);
     } else if (state == XSL_MODEL_LOADING) {
         status_heading(window_, tr("models"), tr("loading_model"), amber_text);
@@ -91,7 +91,7 @@ bool Provider::draw_engine_settings() {
     const bool enabled = engine_mode_ != EngineMode::disabled;
     const bool suspended = engine_mode_ == EngineMode::suspended;
     const bool busy = engine_controls_busy();
-    const bool wide = ImGui::GetContentRegionAvail().x >= 430;
+    const bool wide = ImGui::GetContentRegionAvail().x >= paired_fields_min_width;
     const auto color = !enabled || suspended ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled) :
         engine_failure_ ? ImVec4{0.93f, 0.58f, 0.59f, 1.f} : ready ? green_text : amber_text;
     std::string status = engine_state_label();
@@ -124,11 +124,20 @@ bool Provider::draw_engine_settings() {
     const bool columns = show_threads && wide &&
         ImGui::BeginTable("engine-compute", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
     if (columns) ImGui::TableNextColumn();
+    ImGui::TextUnformatted(tr("compute_device"));
+    if (columns) {
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(tr("cpu_threads"));
+        setting_tooltip("cpu_threads_next_transcription");
+        ImGui::TableNextColumn();
+    }
     bool changed = draw_compute();
     if (show_threads) {
         if (columns) ImGui::TableNextColumn();
-        ImGui::TextUnformatted(tr("cpu_threads"));
-        ImGui::SetItemTooltip("%s", tr("cpu_threads_next_transcription"));
+        else {
+            ImGui::TextUnformatted(tr("cpu_threads"));
+            setting_tooltip("cpu_threads_next_transcription");
+        }
         char available[96];
         std::snprintf(available, sizeof(available), tr("cpu_threads_available"), unsigned(available_cpu_threads_));
         const float room = ImGui::GetContentRegionAvail().x;
@@ -146,8 +155,10 @@ bool Provider::draw_engine_settings() {
             }
             ImGui::EndCombo();
         }
-        ImGui::SetItemTooltip("%s", tr("cpu_threads_next_transcription"));
-        if (inline_count) ImGui::SameLine();
+        if (inline_count) {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+        }
         ImGui::TextDisabled("%s", available);
     }
     if (columns) ImGui::EndTable();
@@ -168,14 +179,14 @@ bool Provider::draw_engine_settings() {
         const auto width = ImGui::CalcTextSize(label.c_str()).x + spacing + ImGui::CalcTextSize(value.c_str()).x;
         if (wide && index && ImGui::GetItemRectMax().x + 2 * spacing + width <= right) ImGui::SameLine(0, 2 * spacing);
         ImGui::BeginGroup();
-        ImGui::TextDisabled("%s", label.c_str());
-        ImGui::SameLine();
-        ImGui::TextUnformatted(value.c_str());
-        ImGui::EndGroup();
         const auto* hint = index == 0 ? "engine_ram_hint" :
             label == tr("engine_gpu_shared") ? "engine_gpu_shared_hint" :
             label == tr("engine_gpu_weights") ? "engine_gpu_weights_hint" : "engine_gpu_memory_hint";
-        ImGui::SetItemTooltip("%s", tr(hint));
+        ImGui::TextDisabled("%s", label.c_str());
+        setting_tooltip(hint);
+        ImGui::SameLine();
+        ImGui::TextUnformatted(value.c_str());
+        ImGui::EndGroup();
     }
     return changed;
 }
@@ -194,38 +205,7 @@ void Provider::draw_settings() {
     ImGui::EndChild();
     if (ImGui::BeginChild("recognition", {}, settings_panel_flags)) changed |= draw_recognition_settings();
     ImGui::EndChild();
-    if (ImGui::BeginChild("microphone-settings", {}, settings_panel_flags)) {
-        window_.section_heading(tr("microphone"));
-        ImGui::TextWrapped("%s", microphone_label().c_str());
-        draw_microphone_button();
-        ImGui::BeginDisabled(broker_.busy());
-        changed |= ImGui::Checkbox(ui_label("prepare_microphone"), &preferences_settings_.prepare_microphone);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("prepare_microphone_hint"));
-        changed |= ImGui::Checkbox(ui_label("microphone_monitoring"), &preferences_settings_.sidetone);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("monitoring_tooltip"));
-        if (preferences_settings_.sidetone) {
-            int gain = static_cast<int>(preferences_settings_.monitor_gain_percent);
-            if (ImGui::SliderInt(ui_label("monitoring_volume"),
-                                 &gain, 0, XSL_MAX_MONITOR_GAIN_PERCENT, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
-                preferences_settings_.monitor_gain_percent = static_cast<uint32_t>(gain);
-                changed = true;
-            }
-            const char* modes[] = {ui_label("standard"),
-                                   ui_label("low_latency")};
-            int selected = preferences_settings_.low_latency_monitoring ? 1 : 0;
-            ImGui::TextUnformatted(tr("monitoring_mode"));
-            ImGui::SetNextItemWidth(-1);
-            if (ImGui::Combo("##monitoring-mode", &selected, modes, IM_ARRAYSIZE(modes))) {
-                preferences_settings_.low_latency_monitoring = selected == 1;
-                changed = true;
-            }
-        }
-        ImGui::EndDisabled();
-    }
-    ImGui::EndChild();
     if (changed) commit_settings();
-    if (ImGui::BeginChild("micro-indicator-settings", {}, settings_panel_flags)) draw_micro_settings();
-    ImGui::EndChild();
     if (ImGui::BeginChild("interface-settings", {}, settings_panel_flags)) {
         window_.section_heading(tr("interface_language"));
         auto& locale = interface_locale();
@@ -255,7 +235,16 @@ void Provider::draw_settings() {
 bool Provider::draw_models() {
     draw_model_heading();
     ImGui::BeginDisabled(!broker_.ready() || identify_ticket_);
+    const bool paired = ImGui::GetContentRegionAvail().x >= paired_fields_min_width &&
+        ImGui::BeginTable("model-selection", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
+    if (paired) ImGui::TableNextColumn();
     ImGui::TextUnformatted(tr("model"));
+    if (paired) {
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(tr("quantization"));
+        setting_tooltip("quantization_tooltip");
+        ImGui::TableNextColumn();
+    }
     ImGui::SetNextItemWidth(-1);
     if (ImGui::BeginCombo("##model", model_label(selected_id_))) {
         for (const auto& model : model_options) {
@@ -269,37 +258,11 @@ bool Provider::draw_models() {
         }
         ImGui::EndCombo();
     }
-    if (const auto* model = find_model_info(selected_id_)) {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        const auto* artifact = selected_entry();
-        const auto measured_ram = artifact ? artifact->find("peak_cpu_ram_mib") : Json::const_iterator{};
-        if (artifact && measured_ram != artifact->end() && measured_ram->is_number_unsigned() && *measured_ram > 0) {
-            const auto peak = measured_ram->get<uint64_t>();
-            const char* level = peak < 600 ? "model_ram_light" : peak < 1000 ? "model_ram_medium" : "model_ram_heavy";
-            ImGui::TextWrapped("%s · %s", tr(level), tr(model->description_key));
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::BeginTooltip()) {
-                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 26 * ImGui::GetFontSize());
-                ImGui::TextUnformatted(tr("model_ram_tooltip"));
-                ImGui::PopTextWrapPos();
-                ImGui::EndTooltip();
-            }
-        } else {
-            ImGui::TextWrapped("%s", tr(model->description_key));
-        }
-        ImGui::PopStyleColor();
+    if (paired) ImGui::TableNextColumn();
+    else {
+        ImGui::TextUnformatted(tr("quantization"));
+        setting_tooltip("quantization_tooltip");
     }
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(tr("quantization"));
-    const bool label_hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip);
-    ImGui::SameLine(0, 5);
-    ImGui::TextDisabled("(?)");
-    if ((label_hovered || ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) && ImGui::BeginTooltip()) {
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 24 * ImGui::GetFontSize());
-        ImGui::TextUnformatted(tr("quantization_tooltip"));
-        ImGui::PopTextWrapPos();
-        ImGui::EndTooltip();
-    }
-    if (ImGui::GetContentRegionAvail().x >= 345) ImGui::SameLine();
     const auto quantizations = selected_id_ == fluid_mini_id ? std::vector<const char*>{"Q2_K/Q4_K"} :
         std::vector<const char*>{"Q4_K_M", "Q6_K", "Q8_0"};
     for (const char* quant : quantizations) {
@@ -317,7 +280,24 @@ bool Provider::draw_models() {
         if (selected) ImGui::PopStyleColor();
         if (quant != quantizations.back()) ImGui::SameLine();
     }
+    if (paired) ImGui::EndTable();
     ImGui::EndDisabled();
+    if (const auto* model = find_model_info(selected_id_)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        const auto* artifact = selected_entry();
+        const auto measured_ram = artifact ? artifact->find("peak_cpu_ram_mib") : Json::const_iterator{};
+        if (artifact && measured_ram != artifact->end() && measured_ram->is_number_unsigned() && *measured_ram > 0) {
+            const auto peak = measured_ram->get<uint64_t>();
+            const char* level = peak < 600 ? "model_ram_light" : peak < 1000 ? "model_ram_medium" : "model_ram_heavy";
+            ImGui::TextUnformatted(tr(level));
+            setting_tooltip("model_ram_tooltip");
+            ImGui::SameLine(0, 4.f);
+            ImGui::TextWrapped("· %s", tr(model->description_key));
+        } else {
+            ImGui::TextWrapped("%s", tr(model->description_key));
+        }
+        ImGui::PopStyleColor();
+    }
     const auto* artifact = selected_entry();
     const auto installed = candidate_path(false);
     const auto candidate = installed.empty() ? candidate_path() : installed;
@@ -452,7 +432,7 @@ bool Provider::draw_recognition_settings() {
     if (active.supports_beam()) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(tr("decoding_paths"));
-        ImGui::SetItemTooltip("%s", tr("decoding_paths_hint"));
+        setting_tooltip("decoding_paths_hint");
         const auto button_width = ImGui::GetFrameHeight() + 6.f;
         const auto spacing = ImGui::GetStyle().ItemSpacing.x;
         const auto right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
@@ -464,7 +444,6 @@ bool Provider::draw_recognition_settings() {
                 preferences_settings_.beam_width = paths;
                 changed = true;
             }
-            ImGui::SetItemTooltip("%s", tr("decoding_paths_hint"));
             if (selected) ImGui::PopStyleColor();
             if (paths < int(XSL_MAX_CANDIDATES)) ImGui::SameLine();
         }
@@ -473,7 +452,7 @@ bool Provider::draw_recognition_settings() {
         bool enabled = preferences_settings_.vocabulary_enabled.value_or(!active.moonshine_small());
         ImGui::BeginDisabled(early);
         bool shown = enabled && !early;
-        if (ImGui::Checkbox(ui_label("vocabulary_bias"), &shown)) {
+        if (checkbox_with_help("vocabulary_bias", &shown, "vocabulary_bias_help")) {
             preferences_settings_.vocabulary_enabled = enabled = shown;
             changed = true;
         }
@@ -487,7 +466,7 @@ bool Provider::draw_recognition_settings() {
                 ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(label);
-            ImGui::SetItemTooltip("%s", tr("vocabulary_weight_help"));
+            setting_tooltip("vocabulary_weight_help");
             ImGui::SameLine();
             float weight = preferences_settings_.vocabulary_weight < 0.0f ? (active.moonshine_small() ? 2.0f : 3.0f) :
                 preferences_settings_.vocabulary_weight;
@@ -496,7 +475,6 @@ bool Provider::draw_recognition_settings() {
                 preferences_settings_.vocabulary_weight = weight;
                 changed = true;
             }
-            ImGui::SetItemTooltip("%s", tr("vocabulary_weight_help"));
             ImGui::SameLine();
             ImGui::BeginDisabled(preferences_settings_.vocabulary_weight < 0.0f);
             if (reset_weight_button()) {
@@ -522,7 +500,6 @@ bool Provider::draw_recognition_settings() {
 
 bool Provider::draw_compute() {
     bool changed = false;
-    ImGui::TextUnformatted(tr("compute_device"));
     const auto compute = compute_label(preferences_settings_.compute);
     ImGui::SetNextItemWidth(-1);
     ImGui::BeginDisabled(!broker_.ready() || (compute_devices_.empty() && preferences_settings_.compute == "cpu"));
@@ -562,7 +539,7 @@ bool Provider::draw_model_memory() {
     };
     const float room = ImGui::GetContentRegionAvail().x;
     const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const bool two_columns = room >= 430;
+    const bool two_columns = room >= paired_fields_min_width;
     const float combo_width = (room - gap) / 2;
     const float second_column = ImGui::GetCursorPosX() + combo_width + gap;
     const char* unload_label = tr("unload_model");

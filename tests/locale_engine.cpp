@@ -115,8 +115,12 @@ int locale_test_engine() {
         } else if (type == "microphones")
             emit({{"type", type}, {"items", Json::array()}});
         else if (type == "begin") {
-            language = cmd.at("language").get<std::string>();
-            emit({{"type", "capture"}, {"session", cmd.at("session")}, {"first_audio_ns", monotonic_ns()}});
+            if (cmd.value("microphone_test", false)) {
+                emit({{"type", "capture"}, {"session", cmd.at("session")}, {"capture_ms", 0}, {"level", 0.0}});
+            } else {
+                language = cmd.at("language").get<std::string>();
+                emit({{"type", "capture"}, {"session", cmd.at("session")}, {"first_audio_ns", monotonic_ns()}});
+            }
             if (deferred_identification.is_object()) emit(std::exchange(deferred_identification, nullptr));
         } else if (type == "end") {
             emit({{"type", "result"}, {"status", XSL_OK}, {"session", cmd.at("session")},

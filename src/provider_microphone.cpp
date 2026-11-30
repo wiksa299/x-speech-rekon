@@ -43,10 +43,24 @@ void Provider::draw_micro_settings() {
     bool changed = ImGui::Checkbox(ui_label("show_in_flight"),
                                    &show_micro_indicator_);
     changed |= ImGui::Checkbox(ui_label("show_requesting_plugin"), &show_micro_requester_);
-    changed |= ImGui::SliderInt(ui_label("background_opacity"), &micro_opacity_, 0, 100, "%d%%",
+    const bool paired = ImGui::GetContentRegionAvail().x >= paired_fields_min_width &&
+        ImGui::BeginTable("indicator-opacity", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
+    if (paired) ImGui::TableNextColumn();
+    ImGui::TextUnformatted(tr("background_opacity"));
+    if (paired) {
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(tr("border_opacity"));
+        ImGui::TableNextColumn();
+    }
+    ImGui::SetNextItemWidth(-1);
+    changed |= ImGui::SliderInt("##background-opacity", &micro_opacity_, 0, 100, "%d%%",
                                 ImGuiSliderFlags_AlwaysClamp);
-    changed |= ImGui::SliderInt(ui_label("border_opacity"), &micro_border_opacity_, 0, 100, "%d%%",
+    if (paired) ImGui::TableNextColumn();
+    else ImGui::TextUnformatted(tr("border_opacity"));
+    ImGui::SetNextItemWidth(-1);
+    changed |= ImGui::SliderInt("##border-opacity", &micro_border_opacity_, 0, 100, "%d%%",
                                 ImGuiSliderFlags_AlwaysClamp);
+    if (paired) ImGui::EndTable();
     if (changed) {
         update_micro_indicator();
         save_preferences();
@@ -94,7 +108,6 @@ bool Provider::draw_microphone_selector() {
     const char* default_input = ui_label("system_default");
     const auto current = microphone_label();
     bool changed = false;
-    ImGui::SetNextItemWidth(-1);
     if (ImGui::BeginCombo("##microphone", current.c_str())) {
         if (ImGui::Selectable(default_input, preferences_settings_.microphone.empty()) && !preferences_settings_.microphone.empty()) {
             preferences_settings_.microphone.clear();
@@ -115,20 +128,6 @@ bool Provider::draw_microphone_selector() {
     return changed;
 }
 
-void Provider::request_microphone_panel() {
-    microphone_panel_requested_ = true;
-    if (broker_.ready()) engine_.send({{"type", "microphones"}});
-}
-
-void Provider::draw_microphone_button() {
-    const bool ready = broker_.service_ready();
-    ImGui::BeginDisabled(!ready);
-    if (ImGui::Button(ui_label("configure_microphone"))) request_microphone_panel();
-    if (!ready && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", engine_state_label());
-    ImGui::EndDisabled();
-}
-
 void Provider::clear_microphone_test() {
     if (microphone_test_.capturing) broker_.cancel_microphone_test(Clock::now());
     if (microphone_test_.session && broker_.ready())
@@ -136,84 +135,99 @@ void Provider::clear_microphone_test() {
     microphone_test_ = {};
 }
 
-void Provider::close_microphone_panel() {
-    microphone_panel_open_ = false;
+void Provider::leave_microphone_page() {
+    microphone_page_active_ = false;
     clear_microphone_test();
 }
 
-void Provider::draw_microphone_panel() {
-    const char* title = ui_label("microphone");
-    if (microphone_panel_requested_) {
-        microphone_panel_requested_ = false;
-        microphone_panel_open_ = true;
-        ImGui::OpenPopup(title);
+void Provider::draw_microphone_page() {
+    if (!ImGui::BeginChild("microphone-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
+        ImGui::EndChild();
+        return;
     }
-    if (!ImGui::IsPopupOpen(title)) return;
-    const auto display = ImGui::GetIO().DisplaySize;
-    const float width = std::clamp(display.x - 24, 220.f, 570.f);
-    ImGui::SetNextWindowSizeConstraints({width, 0}, {width, std::max(140.f, display.y - 24)});
-    bool keep_open = true;
-    if (ImGui::BeginPopupModal(title, &keep_open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        if (!microphone_panel_open_ || !keep_open) {
-            ImGui::CloseCurrentPopup();
-        } else {
-            if (ImGui::BeginChild("mic-input", {}, settings_panel_flags)) {
-                window_.section_heading(tr("audio_input"));
-                ImGui::BeginDisabled(broker_.busy() || microphone_test_.playing);
-                if (draw_microphone_selector()) {
-                    clear_microphone_test();
-                    commit_settings();
-                }
-                ImGui::BeginDisabled(!broker_.ready());
-                if (ImGui::Button(ui_label("refresh_devices")))
-                    engine_.send({{"type", "microphones"}});
-                ImGui::EndDisabled();
-                ImGui::EndDisabled();
-                if (!microphone_test_.device.empty()) {
-                    ImGui::TextWrapped("%s · %s", tr("captured_from"),
-                                       microphone_test_.device.c_str());
-                } else if (preferences_settings_.microphone.empty()) {
-                    const auto device = std::find_if(microphones_.begin(), microphones_.end(),
-                        [](const Json& item) { return item.value("default", false); });
-                    if (device != microphones_.end())
-                        ImGui::TextWrapped("%s · %s", tr("detected_default"),
-                                           device->at("name").get_ref<const std::string&>().c_str());
-                }
-            }
-            ImGui::EndChild();
-            if (ImGui::BeginChild("mic-levels", {}, settings_panel_flags)) draw_microphone_levels();
-            ImGui::EndChild();
-            if (ImGui::BeginChild("mic-review", {}, settings_panel_flags)) {
-                const auto& take = microphone_test_;
-                window_.section_heading(tr("listen_to_the_recording"));
-                ImGui::BeginDisabled(!take.has_take || (!take.playing && broker_.busy()));
-                const auto label = take.playing ? ui_label("stop_playback") :
-                    ui_label("play_recording");
-                if (ImGui::Button(label)) {
-                    const auto sent = engine_.send({{"type", take.playing ? "mic_stop" : "mic_play"}, {"session", take.session}});
-                    if (!take.playing) microphone_test_.playing = sent;
-                    microphone_test_.playback_failed = !sent;
-                }
-                ImGui::EndDisabled();
-                const auto note = take.playback_failed ? tr("audio_output_unavailable") :
-                    take.has_take ? tr("recording_retention") :
-                    tr("make_a_recording_with_the_guided_test");
-                ImGui::TextWrapped("%s", note);
-            }
-            ImGui::EndChild();
-            if (ImGui::Button(ui_label("close"))) {
-                keep_open = false;
-                ImGui::CloseCurrentPopup();
-            }
+    bool changed = false;
+    if (ImGui::BeginChild("mic-input", {}, settings_panel_flags)) {
+        window_.section_heading(tr("audio_input"));
+        ImGui::BeginDisabled(broker_.busy() || microphone_test_.playing);
+        const char* refresh = ui_label("refresh_devices");
+        const auto button_width = ImGui::CalcTextSize(refresh, nullptr, true).x + 2 * ImGui::GetStyle().FramePadding.x;
+        const auto reserved = button_width + ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetNextItemWidth(-reserved);
+        if (draw_microphone_selector()) {
+            clear_microphone_test();
+            changed = true;
         }
-        ImGui::EndPopup();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!broker_.ready());
+        if (ImGui::Button(refresh)) engine_.send({{"type", "microphones"}});
+        ImGui::EndDisabled();
+        if (!microphone_test_.device.empty()) {
+            ImGui::TextWrapped("%s · %s", tr("captured_from"), microphone_test_.device.c_str());
+        } else if (preferences_settings_.microphone.empty()) {
+            const auto device = std::find_if(microphones_.begin(), microphones_.end(),
+                [](const Json& item) { return item.value("default", false); });
+            if (device != microphones_.end())
+                ImGui::TextWrapped("%s · %s", tr("detected_default"),
+                                   device->at("name").get_ref<const std::string&>().c_str());
+        }
+        changed |= checkbox_with_help("prepare_microphone", &preferences_settings_.prepare_microphone,
+                                      "prepare_microphone_hint");
+        ImGui::EndDisabled();
     }
-    if (!keep_open || (microphone_panel_open_ && !ImGui::IsPopupOpen(title))) close_microphone_panel();
+    ImGui::EndChild();
+    if (changed) commit_settings();
+
+    if (ImGui::BeginChild("mic-levels", {}, settings_panel_flags)) draw_microphone_levels();
+    ImGui::EndChild();
+
+    if (ImGui::BeginChild("monitoring-settings", {}, settings_panel_flags)) {
+        window_.section_heading(tr("monitoring"));
+        ImGui::BeginDisabled(broker_.busy());
+        changed = checkbox_with_help("enable_monitoring", &preferences_settings_.sidetone, "monitoring_tooltip");
+        if (preferences_settings_.sidetone) {
+            const char* modes[] = {tr("standard"), tr("low_latency")};
+            int mode = preferences_settings_.low_latency_monitoring ? 1 : 0;
+            int gain = static_cast<int>(preferences_settings_.monitor_gain_percent);
+            const bool paired = ImGui::GetContentRegionAvail().x >= paired_fields_min_width &&
+                ImGui::BeginTable("monitoring-controls", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
+            if (paired) {
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(tr("monitoring_mode"));
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(tr("monitoring_volume"));
+                ImGui::TableNextColumn();
+            } else {
+                ImGui::TextUnformatted(tr("monitoring_mode"));
+            }
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::Combo("##monitoring-mode", &mode, modes, IM_ARRAYSIZE(modes))) {
+                preferences_settings_.low_latency_monitoring = mode == 1;
+                changed = true;
+            }
+            if (paired) ImGui::TableNextColumn();
+            else ImGui::TextUnformatted(tr("monitoring_volume"));
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::SliderInt("##monitoring-volume", &gain, 0, XSL_MAX_MONITOR_GAIN_PERCENT, "%d%%",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                preferences_settings_.monitor_gain_percent = static_cast<uint32_t>(gain);
+                changed = true;
+            }
+            if (paired) ImGui::EndTable();
+        }
+        ImGui::EndDisabled();
+        if (changed) commit_settings();
+    }
+    ImGui::EndChild();
+    if (ImGui::BeginChild("micro-indicator-settings", {}, settings_panel_flags)) draw_micro_settings();
+    ImGui::EndChild();
+    ImGui::EndChild();
 }
 
 void Provider::draw_microphone_levels() {
     auto& take = microphone_test_;
-    window_.section_heading(tr("capture_level"));
+    const auto left = ImGui::GetCursorPosX();
+    const auto room = ImGui::GetContentRegionAvail().x;
+    window_.section_heading(tr("microphone_check"));
     const char* status = status_label(take.status);
     const char* guide = tr("microphone_test_instructions");
     ImVec4 color = take.status == XSL_OK ? green_text : amber_text;
@@ -256,10 +270,10 @@ void Provider::draw_microphone_levels() {
     } else if (broker_.busy()) {
         status = status_label(XSL_BUSY);
         color = amber_text;
-    } else if (!broker_.service_ready()) {
-        status = status_label(XSL_ENGINE_RESTARTING);
-        color = amber_text;
     }
+    const auto status_width = ImGui::CalcTextSize(status).x;
+    if (ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x + status_width <= room)
+        ImGui::SameLine(left + room - status_width);
     ImGui::TextColored(color, "%s", status);
 
     const auto pos = ImGui::GetCursorScreenPos();
@@ -278,7 +292,7 @@ void Provider::draw_microphone_levels() {
     segment(-2, 0, IM_COL32(239, 143, 143, 255));
     if (take.peak > -60) draw->AddLine({x(take.peak), pos.y - 2}, {x(take.peak), pos.y + height + 2}, IM_COL32_WHITE, 2);
     ImGui::Dummy({width, height});
-    ImGui::TextDisabled("−60");
+    ImGui::TextDisabled("-60");
     ImGui::SameLine(std::max(10.f, ImGui::GetCursorPosX() + width - ImGui::CalcTextSize("0 dBFS").x));
     ImGui::TextDisabled("0 dBFS");
 
@@ -289,7 +303,7 @@ void Provider::draw_microphone_levels() {
         else ImGui::TextDisabled("—");
         ImGui::TableNextColumn();
         ImGui::TextWrapped("%s", tr("average_voice_level"));
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("speech_rms_tooltip"));
+        setting_tooltip("speech_rms_tooltip");
         if (take.rms) ImGui::Text("%.1f dBFS", *take.rms);
         else ImGui::TextDisabled("—");
         ImGui::TableNextColumn();
@@ -316,10 +330,32 @@ void Provider::draw_microphone_levels() {
     }
     ImGui::PopStyleColor();
     ImGui::EndDisabled();
-    ImGui::SameLine();
     const auto seconds = microphone_test_seconds - std::min(microphone_test_seconds, take.capture_ms / 1000);
-    if (take.capturing) ImGui::TextDisabled(tr("seconds_remaining"), seconds);
-    else ImGui::TextDisabled("%u s", microphone_test_seconds);
+    if (take.capturing) {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled(tr("seconds_remaining"), seconds);
+    } else {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%u s", microphone_test_seconds);
+        const auto label = take.playing ? ui_label("stop_playback") : ui_label("play_recording");
+        const float button_width = ImGui::CalcTextSize(label, nullptr, true).x + 2 * ImGui::GetStyle().FramePadding.x;
+        const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + button_width <= right) ImGui::SameLine();
+        ImGui::BeginDisabled(!take.has_take || (!take.playing && broker_.busy()));
+        if (ImGui::Button(label)) {
+            const auto sent = engine_.send({{"type", take.playing ? "mic_stop" : "mic_play"}, {"session", take.session}});
+            if (!take.playing) take.playing = sent;
+            take.playback_failed = !sent;
+        }
+        ImGui::EndDisabled();
+        if (take.playback_failed || take.has_take) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", tr(take.playback_failed ? "audio_output_unavailable" : "recording_retention"));
+            ImGui::PopStyleColor();
+        }
+    }
 }
 
 } // namespace xsl

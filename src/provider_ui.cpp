@@ -63,6 +63,24 @@ const char* Provider::latency_label(TestSource source) {
         tr("test_latency");
 }
 
+void Provider::setting_tooltip(const char* key) {
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled) &&
+        ImGui::BeginTooltip()) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 26 * ImGui::GetFontSize());
+        ImGui::TextUnformatted(tr(key));
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+bool Provider::checkbox_with_help(const char* key, bool* value, const char* hint) {
+    const bool changed = ImGui::Checkbox(ui_label(key), value);
+    auto label_start = ImGui::GetItemRectMin();
+    label_start.x += ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x;
+    if (ImGui::IsMouseHoveringRect(label_start, ImGui::GetItemRectMax())) setting_tooltip(hint);
+    return changed;
+}
+
 void Provider::draw() {
     refresh_language();
     if (local_held_ && !window_.pointer_pressed()) {
@@ -81,6 +99,14 @@ void Provider::draw() {
             draw_settings();
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem(ui_label("microphone"))) {
+            if (!microphone_page_active_ && broker_.ready()) engine_.send({{"type", "microphones"}});
+            microphone_page_active_ = true;
+            draw_microphone_page();
+            ImGui::EndTabItem();
+        } else if (microphone_page_active_) {
+            leave_microphone_page();
+        }
         if (ImGui::BeginTabItem(ui_label("test"))) {
             draw_test_page();
             ImGui::EndTabItem();
@@ -95,7 +121,6 @@ void Provider::draw() {
         }
         ImGui::EndTabBar();
     }
-    draw_microphone_panel();
     xsl::pop_settings_style();
 }
 

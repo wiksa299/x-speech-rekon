@@ -6,15 +6,20 @@
 #include <algorithm>
 #include <fstream>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 namespace xsl {
 namespace {
 Json json_file(const fs::path& path) {
     std::ifstream file(path, std::ios::binary);
     return file ? Json::parse(file, nullptr, false) : Json();
+}
+
+template<class T>
+T preference(const Json& source, const char* key, T fallback) {
+    try {
+        return source.value(key, fallback);
+    } catch (const Json::exception&) {
+        return fallback;
+    }
 }
 
 bool valid_digest(std::string_view digest) {
@@ -52,54 +57,6 @@ Profile Provider::decode_profile(const Json& value) {
     return profile.supported() ? profile : Profile{};
 }
 
-PreferencesWriter::PreferencesWriter(fs::path path) : path_(std::move(path)), worker_([this] { run(); }) {}
-
-PreferencesWriter::~PreferencesWriter() {
-    {
-        std::lock_guard lock(mutex_);
-        stopping_ = true;
-    }
-    changed_.notify_one();
-    worker_.join();
-}
-
-void PreferencesWriter::save(std::string contents) {
-    {
-        std::lock_guard lock(mutex_);
-        pending_ = std::move(contents);
-    }
-    changed_.notify_one();
-}
-
-void PreferencesWriter::run() {
-    for (;;) {
-        std::string next;
-        {
-            std::unique_lock lock(mutex_);
-            changed_.wait(lock, [&] { return stopping_ || pending_.has_value(); });
-            if (!pending_) return;
-            next = std::move(*pending_);
-            pending_.reset();
-        }
-        auto temporary = path_;
-        temporary += ".tmp";
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        output << next;
-        output.close();
-        if (output.fail()) {
-            failed_ = true;
-            continue;
-        }
-#ifdef _WIN32
-        failed_ = !MoveFileExW(temporary.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-#else
-        std::error_code error;
-        fs::rename(temporary, path_, error);
-        failed_ = bool(error);
-#endif
-    }
-}
-
 void Provider::load_catalog() {
     catalog_ = json_file(root_ / "catalog.json");
     catalog_error_ = !catalog_.is_array() || catalog_.empty() ||
@@ -121,69 +78,85 @@ std::string Provider::default_quantization_for(const std::string& model) const {
 void Provider::load_preferences() {
     folder_ = root_ / "models";
     selected_quant_ = default_quantization_for(selected_id_);
+    preferences_settings_.profile = {selected_id_, selected_quant_, {}, {}, {}};
     const auto saved = json_file(preferences_);
     if (!saved.is_object()) return;
-    try {
-        folder_ = fs::u8path(saved.value("folder", folder_.u8string()));
-        const auto model = saved.value("id", selected_id_);
-        const Profile preferred{model, saved.value("quant", default_quantization_for(model)), {},
-                                saved.value("path", ""), {}};
-        if (preferred.supported()) {
-            selected_id_ = preferred.id;
-            selected_quant_ = preferred.quant;
-            startup_path_ = preferred.path;
-        }
-        const auto last_good = decode_profile(saved.value("last_good", Json{}));
-        broker_.restore_last_good(last_good);
-        persisted_good_path_ = last_good.path;
-        persisted_good_hash_ = last_good.sha256;
-        draft_.microphone = saved.value("microphone", "");
-        draft_.compute = saved.value("compute", "cpu");
-        draft_.language = saved.value("language", "auto");
-        if (draft_.language != "en-US" && draft_.language != "fr-FR" && draft_.language != "es-ES")
-            draft_.language = "auto";
-        draft_.early = saved.value("early", false);
-        draft_.beam_width = std::clamp(saved.value("beam_width", 1), 1, int(XSL_MAX_CANDIDATES));
-        const auto bias = saved.value("vocabulary_enabled", Json());
-        if (bias.is_boolean()) draft_.vocabulary_enabled = bias.get<bool>();
-        draft_.vocabulary_weight = std::clamp(saved.value("vocabulary_weight", -1.0f), -1.0f, 4.0f);
-        draft_.sidetone = saved.value("sidetone", false);
-        draft_.low_latency_monitoring = saved.value("low_latency_monitoring", false);
-        draft_.monitor_gain_percent = std::clamp(saved.value("monitor_gain_percent", int(XSL_DEFAULT_MONITOR_GAIN_PERCENT)),
-                                                0, int(XSL_MAX_MONITOR_GAIN_PERCENT));
-        show_micro_indicator_ = saved.value("show_micro_indicator", false);
-        show_micro_requester_ = saved.value("show_micro_requester", false);
-        micro_opacity_ = std::clamp(saved.value("micro_opacity", 65), 0, 100);
-        micro_border_opacity_ = std::clamp(saved.value("micro_border_opacity", 50), 0, 100);
-        micro_bounds_ = saved.value("micro_bounds", Window::Bounds{});
-        draft_.load = saved.value("load", 0) == 1 ? LoadPolicy::on_activate : LoadPolicy::on_use;
-        draft_.unload = static_cast<UnloadPolicy>(std::clamp(saved.value("unload", 2), 0, 2));
-        draft_.idle_minutes = std::clamp(saved.value("idle_minutes", 5), 1, 60);
-    } catch (const Json::exception&) {}
-    idle_minutes_draft_ = draft_.idle_minutes;
+    folder_ = fs::u8path(preference(saved, "folder", folder_.u8string()));
+    const auto model = preference(saved, "id", selected_id_);
+    const Profile preferred{model, preference(saved, "quant", default_quantization_for(model)), {},
+                            preference(saved, "path", std::string("")), {}};
+    if (preferred.supported()) {
+        selected_id_ = preferred.id;
+        selected_quant_ = preferred.quant;
+        preferences_settings_.profile = preferred;
+    }
+    const auto last_good = decode_profile(preference(saved, "last_good", Json{}));
+    broker_.restore_last_good(last_good);
+    last_queued_good_ = last_good;
+    preferences_settings_.microphone = preference(saved, "microphone", std::string(""));
+    preferences_settings_.compute = preference(saved, "compute", std::string("cpu"));
+    if (preferences_settings_.compute.compare(0, 7, "vulkan/") != 0 && preferences_settings_.compute.compare(0, 6, "metal/") != 0)
+        preferences_settings_.compute = "cpu";
+    preferences_settings_.language = preference(saved, "language", std::string("auto"));
+    if (preferences_settings_.language != "en-US" && preferences_settings_.language != "fr-FR" && preferences_settings_.language != "es-ES")
+        preferences_settings_.language = "auto";
+    preferences_settings_.early = preference(saved, "early", false);
+    preferences_settings_.beam_width = std::clamp(preference(saved, "beam_width", 1), 1, int(XSL_MAX_CANDIDATES));
+    const auto bias = preference(saved, "vocabulary_enabled", Json());
+    if (bias.is_boolean()) preferences_settings_.vocabulary_enabled = bias.get<bool>();
+    preferences_settings_.vocabulary_weight = std::clamp(preference(saved, "vocabulary_weight", -1.0f), -1.0f, 4.0f);
+    preferences_settings_.prepare_microphone = preference(saved, "prepare_microphone", false);
+    preferences_settings_.sidetone = preference(saved, "sidetone", false);
+    preferences_settings_.low_latency_monitoring = preference(saved, "low_latency_monitoring", false);
+    preferences_settings_.monitor_gain_percent = std::clamp(preference(saved, "monitor_gain_percent", int(XSL_DEFAULT_MONITOR_GAIN_PERCENT)),
+                                            0, int(XSL_MAX_MONITOR_GAIN_PERCENT));
+    show_micro_indicator_ = preference(saved, "show_micro_indicator", false);
+    show_micro_requester_ = preference(saved, "show_micro_requester", false);
+    micro_opacity_ = std::clamp(preference(saved, "micro_opacity", 65), 0, 100);
+    micro_border_opacity_ = std::clamp(preference(saved, "micro_border_opacity", 50), 0, 100);
+    micro_bounds_ = preference(saved, "micro_bounds", Window::Bounds{});
+    preferences_settings_.load = preference(saved, "load", 0) == 1 ? LoadPolicy::on_activate : LoadPolicy::on_use;
+    preferences_settings_.unload = static_cast<UnloadPolicy>(std::clamp(preference(saved, "unload", 2), 0, 2));
+    preferences_settings_.idle_minutes = std::clamp(preference(saved, "idle_minutes", 5), 1, 60);
+    idle_minutes_draft_ = preferences_settings_.idle_minutes;
     if (saved.value("engine_enabled", Json(true)) == false) engine_mode_ = EngineMode::disabled;
     const auto threads = saved.value("cpu_threads", Json());
     if (threads.is_number_integer() && threads >= 1 && threads <= available_cpu_threads_)
-        requested_cpu_threads_ = threads.get<int>();
-    broker_.set_settings(draft_, Clock::now());
+        preferences_settings_.cpu_threads = threads.get<int>();
+    broker_.set_settings(runtime_settings(), Clock::now());
+}
+
+Settings Provider::runtime_settings() const {
+    auto settings = preferences_settings_;
+    settings.profile = broker_.requested_profile();
+    settings.cpu_threads = broker_.settings().cpu_threads;
+    return settings;
+}
+
+void Provider::commit_settings() {
+    broker_.set_settings(runtime_settings(), Clock::now());
+    save_preferences();
+}
+
+void Provider::maintain_preferences(Clock::time_point now) {
+    const auto& last_good = broker_.last_good();
+    const bool reference_changed = last_good.path != last_queued_good_.path || last_good.sha256 != last_queued_good_.sha256;
+    if ((!startup_candidate_ && reference_changed) || (writer_.status().failed() && now >= preferences_retry_at_))
+        save_preferences();
 }
 
 void Provider::save_preferences() {
-    const auto& settings = broker_.settings();
-    persisted_profile_ = settings.profile.path;
-    const auto path = settings.profile.path.empty() ? startup_path_ : settings.profile.path;
-    const auto id = settings.profile.id.empty() ? selected_id_ : settings.profile.id;
-    const auto quant = settings.profile.quant.empty() ? selected_quant_ : settings.profile.quant;
+    const auto& settings = preferences_settings_;
     const auto& last_good = broker_.last_good();
-    persisted_good_path_ = last_good.path;
-    persisted_good_hash_ = last_good.sha256;
+    last_queued_good_ = last_good;
     preferences_retry_at_ = Clock::now() + 5s;
-    Json saved = {{"interface_language", interface_locale().preference()}, {"folder", folder_.u8string()}, {"path", path}, {"id", id}, {"quant", quant},
-        {"engine_enabled", engine_mode_ != EngineMode::disabled}, {"cpu_threads", requested_cpu_threads_},
+    Json saved = {{"interface_language", interface_locale().preference()}, {"folder", folder_.u8string()}, {"path", settings.profile.path}, {"id", settings.profile.id}, {"quant", settings.profile.quant},
+        {"engine_enabled", engine_mode_ != EngineMode::disabled}, {"cpu_threads", preferences_settings_.cpu_threads},
         {"microphone", settings.microphone}, {"compute", settings.compute}, {"language", settings.language},
         {"early", settings.early}, {"beam_width", settings.beam_width},
         {"vocabulary_enabled", settings.vocabulary_enabled ? Json(*settings.vocabulary_enabled) : Json()},
-        {"vocabulary_weight", settings.vocabulary_weight}, {"sidetone", settings.sidetone},
+        {"vocabulary_weight", settings.vocabulary_weight}, {"prepare_microphone", settings.prepare_microphone},
+        {"sidetone", settings.sidetone},
         {"low_latency_monitoring", settings.low_latency_monitoring}, {"monitor_gain_percent", settings.monitor_gain_percent},
         {"load", int(settings.load)},
         {"unload", int(settings.unload)}, {"idle_minutes", settings.idle_minutes},
@@ -191,7 +164,7 @@ void Provider::save_preferences() {
         {"micro_opacity", micro_opacity_}, {"micro_border_opacity", micro_border_opacity_}, {"micro_bounds", micro_bounds_}};
     if (last_good.available()) saved["last_good"] = {{"id", last_good.id}, {"quant", last_good.quant},
         {"revision", last_good.revision}, {"path", last_good.path}, {"sha256", last_good.sha256}};
-    writer_.save(saved.dump(2, ' ', false, Json::error_handler_t::replace));
+    writer_.save(std::move(saved));
 }
 
 } // namespace xsl

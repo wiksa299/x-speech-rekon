@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace xsl {
@@ -35,15 +36,47 @@ bool valid_utf8(std::string_view input);
 bool read_frame(std::istream& stream, Json& message);
 std::string wire_frame(const Json& message);
 
+inline int64_t monotonic_ns(Clock::time_point time = Clock::now()) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+}
+
+inline Clock::time_point monotonic_time(int64_t nanoseconds) {
+    return Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(nanoseconds)));
+}
+
+struct EngineFrame {
+    Json message;
+    Clock::time_point received;
+};
+
+struct EngineInbox {
+    std::vector<EngineFrame> frames;
+    bool failed;
+    bool invalid_protocol = false;
+};
+
+uint64_t protocol_id(const Json& message, const char* field);
+
+struct InferenceEvent {
+    enum class Kind { state, configure_rejected, unload_rejected, capture, level, result };
+
+    static std::optional<InferenceEvent> parse(const Json& message);
+    Kind kind;
+    uint64_t id;
+    uint32_t code = 0;
+};
+
 class Process {
 public:
-    explicit Process(fs::path executable);
+    enum class Mode { engine, preferences };
+    explicit Process(fs::path executable, Mode mode = Mode::engine);
     ~Process();
     Process(const Process&) = delete;
     Process& operator=(const Process&) = delete;
     bool start();
     bool send(const Json& message);
     std::vector<Json> receive();
+    EngineInbox drain();
     bool failed() const;
     void stop();
 
@@ -53,10 +86,38 @@ private:
 };
 
 inline constexpr char parakeet_v2_id[] = "parakeet-tdt-0.6b-v2";
+inline constexpr char parakeet_v3_id[] = "parakeet-tdt-0.6b-v3";
 inline constexpr char nemotron_id[] = "nemotron-3.5-asr-streaming-0.6b";
 inline constexpr char moonshine_small_id[] = "moonshine-streaming-small";
 inline constexpr char fluid_mini_id[] = "fluid-speech-mini";
 inline constexpr char fluid_pro_id[] = "fluid-speech-pro";
+
+struct ModelInfo {
+    const char* id;
+    const char* label;
+    const char* description_key;
+    bool beam, vocabulary_weight, streaming, english_only;
+};
+
+inline constexpr ModelInfo model_options[] = {
+    {parakeet_v3_id, "Parakeet v3", "model_description_parakeet_v3", true, true, false, false},
+    {parakeet_v2_id, "Parakeet v2", "model_description_parakeet_v2", true, true, false, true},
+    {nemotron_id, "Nemotron 3.5 Streaming", "model_description_nemotron", false, false, true, false},
+    {moonshine_small_id, "Moonshine Small", "model_description_moonshine_small", false, true, true, true},
+    {fluid_mini_id, "Fluid Speech Mini", "model_description_fluid_mini", true, true, false, true},
+    {fluid_pro_id, "Fluid Speech Pro", "model_description_fluid_pro", true, true, false, false},
+};
+
+inline const ModelInfo* find_model_info(std::string_view id) {
+    for (const auto& model : model_options)
+        if (id == model.id) return &model;
+    return nullptr;
+}
+
+inline const char* model_label(std::string_view id) {
+    const auto* model = find_model_info(id);
+    return model ? model->label : "—";
+}
 
 struct Profile {
     std::string id;
@@ -68,12 +129,13 @@ struct Profile {
     bool nemotron() const { return id == nemotron_id; }
     bool moonshine_small() const { return id == moonshine_small_id; }
     bool fluid() const { return id == fluid_mini_id || id == fluid_pro_id; }
-    bool supports_beam() const { return parakeet_v2() || id == "parakeet-tdt-0.6b-v3" || fluid(); }
-    bool supports_vocabulary_weight() const { return supports_beam() || moonshine_small(); }
-    bool supported() const { return supports_vocabulary_weight() || nemotron(); }
-    bool english_only() const { return parakeet_v2() || moonshine_small() || id == fluid_mini_id; }
+    bool supports_beam() const { const auto* model = info(); return model && model->beam; }
+    bool supports_vocabulary_weight() const { const auto* model = info(); return model && model->vocabulary_weight; }
+    bool supported() const { return info() != nullptr; }
+    bool english_only() const { const auto* model = info(); return model && model->english_only; }
     bool supports_vocabulary(bool early = false) const { return supported() && !(early && streaming()); }
-    bool streaming() const { return nemotron() || moonshine_small(); }
+    bool streaming() const { const auto* model = info(); return model && model->streaming; }
+    const ModelInfo* info() const { return find_model_info(id); }
     bool available() const { return !path.empty(); }
 };
 
@@ -93,6 +155,7 @@ struct Settings {
     std::optional<bool> vocabulary_enabled;
     float vocabulary_weight = -1.0f;
     bool early = false;
+    bool prepare_microphone = false;
     bool sidetone = false;
     bool low_latency_monitoring = false;
     uint32_t monitor_gain_percent = XSL_DEFAULT_MONITOR_GAIN_PERCENT;
@@ -110,6 +173,7 @@ struct Delivery {
     uint64_t session;
     uint32_t stage = XSL_STAGE_NONE;
     Json result = Json::object();
+    uint64_t subscription = 0;
 };
 
 class Broker {
@@ -119,13 +183,15 @@ public:
     Broker(Send send, Deliver deliver);
     void request(int sender, XslRequest& request, Clock::time_point now);
     void accept(const Json& event, Clock::time_point now);
+    void accept(InferenceEvent event, const Json& payload, Clock::time_point now);
+    bool tracks(InferenceEvent event) const;
     void tick(Clock::time_point now);
-    void set_settings(Settings settings, Clock::time_point now);
+    void set_settings(Settings settings, Clock::time_point now, bool reidentify = false);
     void engine_online(Clock::time_point now);
     void restore_last_good(Profile profile) { last_good_ = std::move(profile); }
     const Profile& last_good() const { return last_good_; }
     void engine_lost(Clock::time_point now, uint32_t unavailable = XSL_ENGINE_RESTARTING);
-    void shutdown(Clock::time_point now);
+    void shutdown();
     void forget(int client, Clock::time_point now);
     uint32_t begin_local(std::string wav, Clock::time_point now, uint64_t& session);
     uint32_t end_local(uint64_t session, Clock::time_point now);
@@ -135,17 +201,26 @@ public:
     void cancel_microphone_test(Clock::time_point now);
     bool busy() const { return active_.has_value(); }
     bool ready() const { return ready_; }
-    bool service_ready() const { return ready_ && configuration_confirmed_ && !draining_session_; }
+    bool service_ready() const { return ready_ && configuration_ == Configuration::confirmed && !draining_session_; }
     uint32_t service_status() const { return service_ready() ? uint32_t(XSL_OK) : engine_unavailable_; }
-    bool restart_due(Clock::time_point now) const { return (draining_session_ && now >= drain_deadline_) ||
-        (ready_ && !configuration_confirmed_ && now >= configure_deadline_); }
+    bool restart_due(Clock::time_point now) const;
+    bool preload_timed_out(Clock::time_point now) const;
+    void defer_preload(bool value) { preload_deferred_ = value; }
+    bool preload_deferred() const { return preload_deferred_; }
+    bool restoring_profile() const { return rollback_pending_; }
+    bool take_profile_restored() { return std::exchange(rollback_confirmed_, false); }
+    void allow_profile_rollback(bool allowed) { rollback_allowed_ = allowed; }
     uint32_t model_state() const { return model_state_; }
     const std::string& actual_compute() const { return actual_compute_; }
     bool cpu_fallback() const { return cpu_fallback_; }
+    uint64_t gpu_weight_bytes() const { return gpu_weight_bytes_; }
     const Settings& settings() const { return settings_; }
-    const std::map<int, std::vector<std::string>>& subscribers() const { return subscribers_; }
+    const Profile& requested_profile() const { return pending_ ? pending_->profile : settings_.profile; }
+    uint64_t subscription(int client) const;
+    void expire_session(Clock::time_point now);
 
 private:
+    enum class Configuration { awaiting_state, preloading, confirmed };
     struct Session {
         int client;
         uint64_t id;
@@ -161,6 +236,8 @@ private:
     void finish(uint32_t status, uint32_t stage, Json result, Clock::time_point now);
     void configure(Clock::time_point now);
     void send_configuration(Clock::time_point now);
+    bool should_preload() const;
+    void configure_audio();
     void abort_session(uint32_t status, uint32_t stage, Clock::time_point now);
     void recover_profile(Clock::time_point now);
     void unload(Clock::time_point now);
@@ -170,9 +247,15 @@ private:
     Deliver deliver_;
     Settings settings_;
     std::optional<Settings> pending_;
+    bool pending_reidentify_ = false;
     Profile last_good_;
     std::optional<Session> active_;
-    std::map<int, std::vector<std::string>> subscribers_;
+    struct Subscription {
+        uint64_t id;
+        std::vector<std::string> terms;
+    };
+    std::map<int, Subscription> subscribers_;
+    uint64_t next_subscription_ = 0;
     Clock::time_point last_use_{};
     uint64_t next_session_ = 0;
     uint64_t generation_ = 0;
@@ -180,7 +263,11 @@ private:
     uint32_t engine_unavailable_ = XSL_ENGINE_RESTARTING;
     std::string actual_compute_;
     bool cpu_fallback_ = false;
-    bool ready_ = false, configuration_confirmed_ = false;
+    uint64_t gpu_weight_bytes_ = 0;
+    bool ready_ = false;
+    Configuration configuration_ = Configuration::awaiting_state;
+    bool preload_deferred_ = false, rollback_allowed_ = true;
+    bool rollback_pending_ = false, rollback_confirmed_ = false;
     uint64_t draining_session_ = 0;
     std::optional<Clock::time_point> configure_retry_, unload_retry_;
     Clock::time_point drain_deadline_{}, configure_deadline_{};

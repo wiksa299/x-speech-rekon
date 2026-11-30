@@ -52,9 +52,18 @@ $models = Join-Path $env:RUNNER_TEMP 'xsl-models'
 $engine = Join-Path $plugin 'bin/xsl-engine.exe'
 $verifier = Join-Path $check 'tools/xsl-check.exe'
 $catalog = Join-Path $plugin 'catalog.json'
-$profiles = @('moonshine-streaming-small/Q8_0', 'parakeet-tdt-0.6b-v2/Q8_0', 'parakeet-tdt-0.6b-v3/Q8_0', 'nemotron-3.5-asr-streaming-0.6b/Q8_0', 'fluid-speech-mini/Q2_K/Q4_K', 'fluid-speech-pro/Q8_0')
+$entries = @(Get-Content -LiteralPath $catalog -Raw | ConvertFrom-Json | ForEach-Object { $_ })
+$defaultByModel = @{}
+foreach ($family in ($entries | Group-Object -Property id)) {
+    $preferred = $family.Group | Where-Object quant -eq 'Q6_K' | Select-Object -First 1
+    if (!$preferred) { $preferred = $family.Group | Where-Object quant -eq 'Q8_0' | Select-Object -First 1 }
+    if (!$preferred) { $preferred = $family.Group | Select-Object -First 1 }
+    $defaultByModel[$family.Name] = "$($preferred.id)/$($preferred.quant)"
+}
 if ($FullCatalog) {
-    $profiles = @(Get-Content -LiteralPath $catalog -Raw | ConvertFrom-Json | ForEach-Object { "$($_.id)/$($_.quant)" })
+    $profiles = @($entries | ForEach-Object { "$($_.id)/$($_.quant)" })
+} else {
+    $profiles = @($entries | ForEach-Object { $defaultByModel[$_.id] } | Select-Object -Unique)
 }
 
 Write-Host 'Checking the packaged engine protocol'
@@ -71,32 +80,27 @@ foreach ($profile in $profiles) {
 }
 
 $englishWav = Join-Path $plugin 'test-en.wav'
+$moonshine = $defaultByModel['moonshine-streaming-small']
 Write-Host 'Checking model discovery and CPU fallback'
-& $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --verify-files --profile moonshine-streaming-small/Q8_0 --compute vulkan/ci-unavailable
+& $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --verify-files --profile $moonshine --compute vulkan/ci-unavailable
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-if ($FullCatalog) {
-    Write-Host 'Testing transcription for all catalog profiles'
-    & $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav
+foreach ($profile in $profiles) {
+    if ($profile -eq $moonshine) { continue } # Already exercised above.
+    Write-Host "Testing file transcription and PTT for $profile"
+    $options = @()
+    if ($profile -like 'fluid-speech-*') { $options = @('--beam', '3') }
+    & $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --profile $profile @options
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
-if (-not $FullCatalog) {
-    Write-Host 'Testing English-only Parakeet v2'
-    & $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --profile parakeet-tdt-0.6b-v2/Q8_0
-    if ($LASTEXITCODE) { exit $LASTEXITCODE }
-}
-foreach ($profile in @('fluid-speech-mini/Q2_K/Q4_K', 'fluid-speech-pro/Q8_0')) {
-    Write-Host "Testing packed weights and a three-path decode for $profile"
-    & $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --profile $profile --beam 3
-    if ($LASTEXITCODE) { exit $LASTEXITCODE }
-}
-foreach ($locale in 'en','fr','es') {
-    if ($FullCatalog -and $locale -eq 'en') { continue }
+$parakeet = $defaultByModel['parakeet-tdt-0.6b-v3']
+$nemotron = $defaultByModel['nemotron-3.5-asr-streaming-0.6b']
+foreach ($locale in 'fr','es') {
     Write-Host "Testing Parakeet and Nemotron with the $locale recording"
     $wav = Join-Path $plugin "test-$locale.wav"
-    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --profile parakeet-tdt-0.6b-v3/Q8_0
+    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --profile $parakeet
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    $recognitionLocale = @{ en = 'en-US'; fr = 'fr-FR'; es = 'es-ES' }[$locale]
-    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --profile nemotron-3.5-asr-streaming-0.6b/Q8_0 --language $recognitionLocale
+    $recognitionLocale = @{ fr = 'fr-FR'; es = 'es-ES' }[$locale]
+    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --profile $nemotron --language $recognitionLocale
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 

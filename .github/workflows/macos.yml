@@ -1,0 +1,39 @@
+name: macOS arm64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check Metal compiler
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+          fi
+      - name: Configure, build and test
+        run: |
+          cmake -S . -B build/macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DXSL_METAL=ON
+          cmake --build build/macos --parallel 2
+          ctest --test-dir build/macos --output-on-failure
+      - name: Package CPU and Metal
+        run: bash cmake/package-macos.sh build/macos
+      - name: Upload macOS archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: X-Speech-Listen-macOS-arm64
+          path: |
+            dist/X-Speech-Listen-macOS-arm64.zip
+            dist/X-Speech-Listen-macOS-arm64.zip.sha256
+          if-no-files-found: error

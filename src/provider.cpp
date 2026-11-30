@@ -25,6 +25,8 @@ fs::path plugin_root() {
 fs::path engine_path(const fs::path& root) {
 #ifdef _WIN32
     return root / "bin" / "xsl-engine.exe";
+#elif defined(__APPLE__)
+    return root / "bin" / "xsl-engine.app" / "Contents" / "MacOS" / "xsl-engine";
 #else
     return root / "bin" / "xsl-engine";
 #endif
@@ -37,14 +39,15 @@ std::string plugin_string(int id, bool signature) {
 }
 } // namespace
 
-Provider::Provider() : root_(plugin_root()), preferences_(preferences_path()), writer_(preferences_), process_(engine_path(root_)),
-    broker_([&](const Json& command) { return process_.send(command); },
+Provider::Provider() : root_(plugin_root()), preferences_(preferences_path()),
+    writer_(preferences_, engine_path(root_)), engine_(engine_path(root_)),
+    broker_([&](const Json& command) { return engine_.send(command); },
             [&](const Delivery& delivery) { pending_events_.push_back(delivery); }),
     window_([&] { draw(); }, 660, 610, root_ / "NotoSans-Regular.ttf", xplm_WindowDecorationRoundRectangle, true, 480) {
     load_catalog();
     initialize_interface(false);
     available_cpu_threads_ = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-    requested_cpu_threads_ = default_cpu_threads(available_cpu_threads_);
+    preferences_settings_.cpu_threads = default_cpu_threads(available_cpu_threads_);
     load_preferences();
     if (engine_mode_ == EngineMode::disabled) {
         engine_status_ = XSL_ENGINE_DISABLED;
@@ -63,16 +66,24 @@ Provider::Provider() : root_(plugin_root()), preferences_(preferences_path()), w
 Provider::~Provider() {
     shutting_down_ = true;
     XPLMUnregisterFlightLoopCallback(tick_callback, this);
-    if (engine_transition_.valid()) engine_transition_.wait();
-    broker_.shutdown(Clock::now());
+    maintain_preferences(Clock::time_point::max());
+    broker_.shutdown();
     dispatch_events();
-    process_.stop();
+    if (!writer_.close()) XPLMDebugString("X-Speech Listen: final preferences write did not complete\n");
+    engine_.close();
     XPLMDestroyMenu(menu_);
     XPLMRemoveMenuItem(XPLMFindPluginsMenu(), menu_index_);
 }
 
 void Provider::request(int sender, XslRequest& command) {
     if (shutting_down_ || sender < 0 || !XPLMIsPluginEnabled(sender)) return;
+    const auto previous = subscribers_.find(sender);
+    if (previous != subscribers_.end() && plugin_string(sender, true) != previous->second.second) {
+        broker_.forget(sender, Clock::now());
+        cancel_activity(sender);
+        subscribers_.erase(previous);
+    }
+    if (receive_engine()) restart_engine(true);
     const auto now = Clock::now();
     broker_.request(sender, command, now);
     if (command.struct_size < sizeof(command) || command.version != XSL_ABI_VERSION) return;
@@ -83,6 +94,7 @@ void Provider::request(int sender, XslRequest& command) {
         subscribers_.erase(sender);
         cancel_activity(sender);
     } else if (command.operation == XSL_PTT_BEGIN) {
+        if (command.status == XSL_OK) wake_flight_loop();
         add_activity(sender, command.session, command.status, plugin_string(sender, false),
                      TestSource::microphone, broker_.model_state() == XSL_MODEL_READY, now);
     } else if (command.operation == XSL_PTT_END && command.status == XSL_OK) {
@@ -93,11 +105,16 @@ void Provider::request(int sender, XslRequest& command) {
 void Provider::menu_callback(void* owner, void*) {
     auto& self = *static_cast<Provider*>(owner);
     self.window_.show("X-Speech Listen");
-    if (self.broker_.ready()) self.process_.send({{"type", "microphones"}});
+    if (self.broker_.ready()) self.engine_.send({{"type", "microphones"}});
 }
 
 float Provider::tick_callback(float, float, int, void* owner) {
     auto& self = *static_cast<Provider*>(owner);
+    self.ticking_ = true;
+    struct ClearFlag {
+        bool& flag;
+        ~ClearFlag() { flag = false; }
+    } clear{self.ticking_};
     try { return self.tick(); }
     catch (const std::exception&) {
         XPLMDebugString("X-Speech Listen: provider update failed\n");
@@ -133,36 +150,25 @@ void Provider::record_incident(uint32_t status, uint32_t stage, TestSource sourc
     if (incidents_.size() > 8) incidents_.pop_back();
 }
 
-void Provider::engine_started(bool started, Clock::time_point now) {
-    waiting_for_hello_ = started;
-    if (started) {
-        hello_deadline_ = now + 5s;
-    } else {
-        retry_at_ = now + 2s;
-        if (engine_status_ != XSL_ENGINE_LOST) record_incident(XSL_ENGINE_LOST);
-        engine_status_ = XSL_ENGINE_LOST;
-        engine_failure_ = "engine_could_not_start";
-    }
-}
-
 void Provider::restart_engine(bool recovery) {
     const auto now = Clock::now();
-    if (engine_mode_ != EngineMode::enabled || engine_transition_.valid() || (recovery && now < retry_at_)) return;
-    try {
-        engine_transition_ = std::async(std::launch::async, [this] { return process_.start(); });
-    } catch (const std::system_error&) {
+    if (engine_mode_ != EngineMode::enabled) return;
+    const bool had_connection = broker_.ready() || engine_.connecting();
+    const bool scheduled = engine_.restart(now, recovery);
+    if (!scheduled && (!recovery || recovery_pending_ || engine_.transitioning())) return;
+    // Report the service loss even if the next launch is still on cooldown.
+    if (!recovery_pending_ || !recovery) {
+        const bool preload_timeout = recovery && broker_.preload_timed_out(now);
+        if (!recovery || preload_timeout) broker_.defer_preload(preload_timeout);
+        if (preload_timeout) record_incident(XSL_TIMEOUT);
+        else if (recovery && had_connection) record_incident(XSL_ENGINE_LOST);
         reset_engine(XSL_ENGINE_RESTARTING, now);
-        protocol_fault_ = true;
-        engine_started(false, now);
-        XPLMDebugString("X-Speech Listen: could not schedule engine restart\n");
-        return;
     }
-    if (recovery && (broker_.ready() || waiting_for_hello_)) record_incident(XSL_ENGINE_LOST);
-    reset_engine(XSL_ENGINE_RESTARTING, now);
-    draft_.profile = broker_.settings().profile;
-    draft_.cpu_threads = requested_cpu_threads_;
-    broker_.set_settings(draft_, now);
-    retry_at_ = now + 500ms;
+    recovery_pending_ = !scheduled;
+    if (!scheduled) return;
+    auto settings = runtime_settings();
+    settings.cpu_threads = preferences_settings_.cpu_threads;
+    broker_.set_settings(std::move(settings), now);
 }
 
 void Provider::reset_engine(uint32_t status, Clock::time_point now) {
@@ -171,15 +177,23 @@ void Provider::reset_engine(uint32_t status, Clock::time_point now) {
     microphone_test_ = {};
     if (microphone_interrupted) microphone_test_.status = XSL_ENGINE_LOST;
     last_monitoring_ = {};
+    memory_ticket_ = {};
+    engine_memory_ = {};
+    next_memory_sample_ = {};
     protocol_fault_ = false;
+    recovery_pending_ = false;
     clear_file_requests();
-    waiting_for_hello_ = false;
     boot_selection_ = !broker_.settings().profile.available();
+    if (!startup_profile_) {
+        startup_candidates_.clear();
+        startup_candidate_.reset();
+        broker_.allow_profile_rollback(true);
+    }
     engine_status_ = status;
 }
 
 bool Provider::engine_controls_busy() const {
-    return engine_transition_.valid() || waiting_for_hello_ || broker_.busy() ||
+    return engine_.transitioning() || engine_.connecting() || broker_.busy() ||
         (broker_.ready() && !broker_.service_ready()) || broker_.model_state() == XSL_MODEL_LOADING ||
         microphone_test_.playing || scan_ticket_ || identify_ticket_ || browse_ticket_ || wav_ticket_ || download_ticket_;
 }
@@ -191,15 +205,7 @@ void Provider::change_engine_mode(EngineMode mode) {
         engine_mode_ = mode;
         restart_engine();
     } else {
-        try {
-            engine_transition_ = std::async(std::launch::async, [this] {
-                process_.stop();
-                return false;
-            });
-        } catch (const std::system_error&) {
-            record_incident(XSL_ENGINE_ERROR);
-            return;
-        }
+        if (!engine_.suspend()) return;
         engine_mode_ = mode;
         engine_failure_ = nullptr;
         reset_engine(mode == EngineMode::disabled ? XSL_ENGINE_DISABLED : XSL_ENGINE_SUSPENDED, Clock::now());
@@ -230,6 +236,73 @@ void Provider::refresh_language() {
         XPLMSetMenuItemName(menu_, settings_item_, tr("settings"), 0);
 }
 
+void Provider::sample_engine_memory(Clock::time_point now) {
+    if (!window_.visible()) {
+        memory_ticket_ = {};
+        engine_memory_ = {};
+        next_memory_sample_ = {};
+        return;
+    }
+    if (memory_ticket_.expired(now)) {
+        memory_ticket_ = {};
+        engine_memory_ = {};
+    }
+    if (!broker_.ready() || memory_ticket_ || now < next_memory_sample_) return;
+    next_memory_sample_ = now + 2s;
+    const auto ticket = ++next_ticket_;
+    const auto compute = broker_.model_state() == XSL_MODEL_READY && !broker_.cpu_fallback() ?
+        broker_.settings().compute : "";
+    if (engine_.send({{"type", "memory"}, {"ticket", ticket}, {"compute", compute}}))
+        memory_ticket_ = {ticket, now + 4s};
+}
+
+void Provider::wake_flight_loop() {
+    if (!ticking_) XPLMSetFlightLoopCallbackInterval(tick_callback, -1.0f, 1, this);
+}
+
+bool Provider::receive_engine() {
+    if (engine_mode_ != EngineMode::enabled || protocol_fault_ || recovery_pending_) return false;
+    auto update = engine_.drain(Clock::now());
+    if (update.hello) {
+        engine_version_ = std::move(update.hello->version);
+        compute_devices_ = std::move(update.hello->devices);
+        engine_status_ = XSL_OK;
+        engine_failure_ = nullptr;
+        broker_.engine_online(update.hello->received);
+        scan();
+        if (window_.visible()) engine_.send({{"type", "microphones"}});
+    }
+    for (const auto& frame : update.frames) {
+        broker_.expire_session(frame.received);
+        try {
+            on_engine_event(frame.message, frame.received);
+        } catch (const std::exception&) {
+            protocol_fault_ = true;
+            engine_failure_ = "engine_communication_failed";
+            return true;
+        }
+    }
+    switch (update.fault) {
+    case EngineSupervisor::Fault::none: return false;
+    case EngineSupervisor::Fault::start:
+        if (engine_status_ != XSL_ENGINE_LOST) record_incident(XSL_ENGINE_LOST);
+        engine_status_ = XSL_ENGINE_LOST;
+        engine_failure_ = "engine_could_not_start";
+        break;
+    case EngineSupervisor::Fault::hello_timeout:
+        engine_failure_ = "engine_start_timed_out";
+        record_incident(XSL_TIMEOUT);
+        break;
+    case EngineSupervisor::Fault::protocol:
+        engine_failure_ = "engine_communication_failed";
+        break;
+    case EngineSupervisor::Fault::disconnected:
+        engine_failure_ = "engine_disconnected";
+        break;
+    }
+    return true;
+}
+
 float Provider::tick() {
     refresh_language();
     const auto now = Clock::now();
@@ -243,33 +316,20 @@ float Provider::tick() {
             ++it;
         }
     }
+    const bool failed = receive_engine();
     broker_.tick(now);
-    if (engine_transition_.valid()) {
-        if (engine_transition_.wait_for(0ms) != std::future_status::ready) return 0.05f;
-        bool started = false;
-        try { started = engine_transition_.get(); }
-        catch (const std::exception&) { XPLMDebugString("X-Speech Listen: engine restart failed\n"); }
-        if (engine_mode_ == EngineMode::enabled) engine_started(started, now);
-    } else if (engine_mode_ == EngineMode::enabled && (protocol_fault_ || process_.failed() || broker_.restart_due(now) ||
-               (waiting_for_hello_ && now > hello_deadline_))) {
-        if (!protocol_fault_) {
-            if (waiting_for_hello_ && now > hello_deadline_) engine_failure_ = "engine_start_timed_out";
-            else if (broker_.restart_due(now)) engine_failure_ = "engine_response_timed_out";
-            else if (!engine_failure_) engine_failure_ = "engine_disconnected";
-        }
+    maintain_preferences(now);
+    const bool recover = recovery_pending_ || protocol_fault_ || failed || broker_.restart_due(now);
+    engine_.observe_service(!recover && broker_.service_ready(), now);
+    if (engine_mode_ == EngineMode::enabled && recover) {
+        if (!recovery_pending_ && !protocol_fault_ && !failed) engine_failure_ = "engine_response_timed_out";
         restart_engine(true);
         dispatch_events();
         return 0.05f;
     }
-    if (engine_mode_ == EngineMode::enabled)
-        for (const auto& message : process_.receive()) on_engine_event(message, now);
-    if (scan_deferred_ && !scan_ticket_ && !browse_ticket_ && !wav_ticket_) scan();
-    if (scan_ticket_.expired(now) || identify_ticket_.expired(now) || browse_ticket_.expired(now) ||
-        wav_ticket_.expired(now) || download_ticket_.expired(now)) {
-        record_incident(XSL_TIMEOUT);
-        // Recycling the engine also closes a file picker or transfer that no longer replies.
-        restart_engine(true);
-    }
+    sample_engine_memory(now);
+    if (scan_deferred_ && !scan_ticket_) scan();
+    expire_file_requests(now);
     if (local_held_ && !window_.visible()) {
         broker_.cancel_local(now);
         local_held_ = false;
@@ -280,77 +340,18 @@ float Provider::tick() {
         micro_bounds_ = micro_window_->bounds();
         save_preferences();
     }
-    const auto& profile = broker_.settings().profile;
-    const auto& last_good = broker_.last_good();
-    if (profile.path != persisted_profile_ || last_good.path != persisted_good_path_ ||
-        last_good.sha256 != persisted_good_hash_ || (writer_.failed() && now >= preferences_retry_at_)) {
-        save_preferences();
-    }
     return broker_.busy() ? -1.0f : 0.05f;
 }
 
 void Provider::on_engine_event(const Json& message, Clock::time_point now) {
     const auto type = message.value("type", "");
     const auto ticket = message.value("ticket", uint64_t(0));
-    if (type == "hello") {
-        if (message.value("protocol", 0) != 1) throw std::runtime_error("Unsupported engine protocol");
-        const auto& devices = message.at("devices");
-        if (!devices.is_array() || !std::all_of(devices.begin(), devices.end(), [](const Json& device) {
-            return string_fields(device, {"id", "label"});
-        })) throw std::runtime_error("Invalid engine devices");
-        engine_version_ = message.at("version").get<std::string>();
-        waiting_for_hello_ = false;
-        engine_status_ = XSL_OK;
-        engine_failure_ = nullptr;
-        compute_devices_ = devices;
-        broker_.engine_online(now);
-        scan();
-        if (window_.visible()) process_.send({{"type", "microphones"}});
-    } else if (type == "capture" || type == "level" || type == "result" || type == "state" ||
-               type == "inference_rejected") {
-        const auto session = message.value("session", uint64_t(0));
-        const bool level_event = type == "level" || type == "capture";
-        if (type == "capture" && session && message.contains("monitoring")) {
-            const auto& monitoring = message.at("monitoring");
-            if (string_fields(monitoring, {"mode"}) && monitoring.contains("fallback") && monitoring["fallback"].is_boolean() &&
-                monitoring.contains("stream_rate") && monitoring["stream_rate"].is_number_unsigned() &&
-                monitoring.contains("output_rate") && monitoring["output_rate"].is_number_unsigned() &&
-                monitoring.contains("output_period_frames") && monitoring["output_period_frames"].is_number_unsigned())
-                last_monitoring_ = monitoring;
-        }
-        if (session == test_session_ && level_event)
-            test_level_ = message.value("level", 0.0f);
-        if (session && session == microphone_test_.session && level_event && microphone_test_.capturing) {
-            const auto level = std::clamp(message.value("level", 0.0f), 0.000001f, 1.0f);
-            microphone_test_.level = 20.0f * std::log10(level);
-            microphone_test_.peak = std::max(microphone_test_.peak, microphone_test_.level);
-            microphone_test_.capture_ms = message.at("capture_ms").get<uint32_t>();
-            if (type == "capture") microphone_test_.device = message.value("microphone", "");
-        }
-        if (type == "result" && message.at("status") == XSL_OK) {
-            if (message.value("microphone_test", false)) {
-                if (!message.at("capture_ms").is_number_unsigned() || !message.at("clipped").is_number_unsigned() ||
-                    !message.at("peak_dbfs").is_number() ||
-                    !(message.at("rms_dbfs").is_null() || message.at("rms_dbfs").is_number()))
-                    throw std::runtime_error("Invalid microphone test result");
-            } else if (!string_fields(message, {"text", "language"}) || !message.at("vocabulary").is_number_unsigned() ||
-                       !message.at("capture_ms").is_number_unsigned() || !message.at("compute_ms").is_number_unsigned()) {
-                throw std::runtime_error("Invalid engine result");
-            }
-        }
-        const auto path = broker_.settings().profile.path;
-        const auto hash = broker_.settings().profile.sha256;
-        broker_.accept(message, now);
-        if (broker_.service_ready()) manually_restarting_ = false;
-        const auto& active = broker_.settings().profile;
-        if (active.path != path || active.sha256 != hash) {
-            if (!model_picker_edited_) {
-                selected_id_ = active.id;
-                selected_quant_ = active.quant;
-            }
-            profile_recovered_ = true;
-            record_incident(XSL_MODEL_UNAVAILABLE);
-        }
+    if (type == "memory") {
+        if (!memory_ticket_.matches(ticket)) return;
+        memory_ticket_ = {};
+        engine_memory_ = message;
+    } else if (const auto event = InferenceEvent::parse(message)) {
+        on_inference_event(*event, message, now);
     } else if (type == "mic_playback") {
         if (message.value("session", uint64_t(0)) == microphone_test_.session && microphone_test_.playing) {
             microphone_test_.playing = false;
@@ -363,275 +364,9 @@ void Provider::on_engine_event(const Json& message, Clock::time_point now) {
             return string_fields(item, {"id", "name"});
         })) throw std::runtime_error("Invalid engine microphone list");
         microphones_ = items;
-    } else if (type == "scan" && scan_ticket_.matches(ticket)) {
-        scan_ticket_ = {};
-        const auto folder_change = std::exchange(folder_change_, std::nullopt);
-        scan_error_ = message.value("status", "error") != "ok";
-        if (scan_error_) {
-            record_incident(XSL_ENGINE_ERROR);
-            if (boot_selection_ && !startup_path_.empty()) identify(startup_path_);
-            return;
-        }
-        const auto& items = message.at("items");
-        if (!items.is_array() || !std::all_of(items.begin(), items.end(), [](const Json& item) {
-            return string_fields(item, {"state", "path"}) && (item["state"] != "candidate" ||
-                string_fields(item, {"id", "quant"}));
-        })) throw std::runtime_error("Invalid engine scan result");
-        if (folder_change) {
-            folder_ = fs::u8path(*folder_change);
-            save_preferences();
-        }
-        models_ = items;
-        if (boot_selection_) {
-            boot_selection_ = false;
-            std::string candidate;
-            if (!startup_path_.empty()) {
-                for (const auto& file : models_) {
-                    if (file.value("state", "") == "candidate" && file.value("path", "") == startup_path_)
-                        candidate = startup_path_;
-                }
-            }
-            if (candidate.empty() && broker_.last_good().available()) candidate = broker_.last_good().path;
-            if (candidate.empty()) candidate = candidate_path();
-            if (candidate.empty()) {
-                for (const auto& file : models_) {
-                    if (file.value("state", "") == "candidate") {
-                        candidate = file.at("path").get<std::string>();
-                        break;
-                    }
-                }
-            }
-            if (!candidate.empty()) identify(candidate);
-        }
-    } else if (type == "identify" && identify_ticket_.matches(ticket)) {
-        identify_ticket_ = {};
-        boot_selection_ = false;
-        const auto profile = decode_profile(message.value("model", Json{}));
-        if (profile.available()) {
-            draft_.profile = profile;
-            if (!model_picker_edited_) {
-                selected_id_ = draft_.profile.id;
-                selected_quant_ = draft_.profile.quant;
-            }
-            broker_.set_settings(draft_, now);
-            save_preferences();
-            model_error_ = profile_recovered_ = false;
-        } else {
-            model_error_ = true;
-            record_incident(XSL_MODEL_UNAVAILABLE);
-            if (!broker_.settings().profile.available() && broker_.last_good().available()) {
-                draft_.profile = broker_.last_good();
-                broker_.set_settings(draft_, now);
-                if (!model_picker_edited_) {
-                    selected_id_ = draft_.profile.id;
-                    selected_quant_ = draft_.profile.quant;
-                }
-                model_error_ = false;
-                profile_recovered_ = true;
-            }
-        }
-    } else if (type == "browse" && browse_ticket_.matches(ticket)) {
-        browse_ticket_ = {};
-        folder_picker_failed_ = message.value("status", "error") != "ok";
-        if (folder_picker_failed_) record_incident(XSL_ENGINE_ERROR);
-        auto path = message.value("path", "");
-        if (!folder_picker_failed_ && !path.empty()) change_models_folder(std::move(path), true);
-    } else if (type == "browse_wav" && wav_ticket_.matches(ticket)) {
-        wav_ticket_ = {};
-        wav_picker_failed_ = message.value("status", "error") != "ok";
-        if (wav_picker_failed_) record_incident(XSL_ENGINE_ERROR, XSL_STAGE_NONE, TestSource::wav);
-        auto path = message.value("path", "");
-        if (!wav_picker_failed_ && !path.empty()) start_test(TestSource::wav, std::move(path));
-    } else if (type == "download_progress" && download_ticket_.matches(ticket)) {
-        downloaded_ = message.value("bytes", uint64_t(0));
-    } else if (type == "download" && download_ticket_.matches(ticket)) {
-        download_ticket_ = {};
-        download_state_ = message.value("status", "error");
-        if (download_state_ == "ok") scan();
-        else if (download_state_ != "cancelled") record_incident(XSL_ENGINE_ERROR);
+    } else {
+        on_file_event(type, message, now);
     }
-}
-
-void Provider::dispatch_events() {
-    std::vector<Delivery> events;
-    events.swap(pending_events_);
-    for (const auto& event : events) {
-        if (event.client == microphone_client) {
-            if (event.kind != XSL_RESULT || event.session != microphone_test_.session) continue;
-            auto& test = microphone_test_;
-            test.capturing = test.ending = false;
-            test.status = event.status;
-            test.has_take = event.status == XSL_OK;
-            if (test.has_take) {
-                test.peak = test.level = event.result.at("peak_dbfs").get<float>();
-                test.capture_ms = event.result.at("capture_ms").get<uint32_t>();
-                test.clipped = event.result.at("clipped").get<uint32_t>();
-                const auto& rms = event.result.at("rms_dbfs");
-                if (!rms.is_null()) test.rms = rms.get<float>();
-            }
-            continue;
-        }
-        std::optional<uint32_t> latency;
-        if (event.kind == XSL_CAPTURE_STARTED) {
-            if (auto* row = pending_activity(event.client, event.session))
-                row->progress.confirm_audio(Clock::now());
-        } else if (event.kind == XSL_RESULT) {
-            if (auto* row = pending_activity(event.client, event.session)) {
-                row->status = event.status;
-                row->stage = event.stage;
-                row->pending = false;
-                record_incident(event.status, event.stage, row->source);
-                if (event.status == XSL_OK && row->progress.processing_since) {
-                    latency = static_cast<uint32_t>(
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            Clock::now() - *row->progress.processing_since).count());
-                    row->latency_ms = latency;
-                }
-                if (event.result.is_object()) {
-                    row->model = event.result.value("id", "");
-                    row->quant = event.result.value("quant", "");
-                    row->text = event.result.value("text", "");
-                    row->vocabulary = event.result.value("vocabulary", uint32_t(XSL_VOCAB_NONE));
-                }
-            }
-        }
-        if (event.client == local_client) {
-            if (event.session != test_session_) continue;
-            if (event.kind == XSL_CAPTURE_STARTED) listening_ = true;
-            if (event.kind == XSL_RESULT) {
-                listening_ = local_held_ = false;
-                test_pending_ = false;
-                test_level_ = 0;
-                test_status_ = event.status;
-                test_text_ = event.result.is_object() ? event.result.value("text", "") : "";
-                test_latency_ms_ = latency;
-            }
-            continue;
-        }
-        std::string text, model, revision, quant, language;
-        XslString candidates[XSL_MAX_CANDIDATES]{};
-        uint32_t candidate_count = 0;
-        uint32_t vocab = XSL_VOCAB_NONE, capture_ms = 0, compute_ms = 0;
-        if (event.status == XSL_OK && event.kind == XSL_RESULT) {
-            text = event.result.value("text", "");
-            model = event.result.value("id", "");
-            revision = event.result.value("revision", "");
-            quant = event.result.value("quant", "");
-            language = event.result.value("language", "");
-            vocab = event.result.value("vocabulary", uint32_t(XSL_VOCAB_NONE));
-            capture_ms = event.result.value("capture_ms", 0u);
-            compute_ms = event.result.value("compute_ms", 0u);
-            if (!text.empty()) candidates[candidate_count++] = {text.c_str(), uint32_t(text.size())};
-            const auto found = event.result.find("candidates");
-            if (candidate_count && found != event.result.end() && found->is_array() &&
-                !found->empty() && found->front() == text) {
-                for (size_t i = 1; i < found->size() && candidate_count < XSL_MAX_CANDIDATES; ++i) {
-                    const auto& candidate = (*found)[i];
-                    if (!candidate.is_string()) continue;
-                    const auto& value = candidate.get_ref<const std::string&>();
-                    if (!value.empty() && value.size() <= max_result_size)
-                        candidates[candidate_count++] = {value.c_str(), uint32_t(value.size())};
-                }
-            }
-        }
-        if (event.kind == XSL_RESULT) {
-            const auto log = "X-Speech Listen PTT " + status_name(event.status) + " " + model + " " +
-                std::to_string(capture_ms) + "ms audio " + std::to_string(compute_ms) + "ms compute\n";
-            XPLMDebugString(log.c_str());
-        }
-        if (!subscribers_.count(event.client) || !XPLMIsPluginEnabled(event.client)) continue;
-        XslEvent outgoing{XSL_ABI_VERSION, sizeof(XslEvent), event.kind, event.status, event.session,
-            vocab, event.stage, capture_ms, compute_ms, text.c_str(), model.c_str(), revision.c_str(),
-            quant.c_str(), language.c_str(), candidate_count, candidate_count ? candidates : nullptr};
-        XPLMSendMessageToPlugin(event.client, XSL_MESSAGE_EVENT, &outgoing);
-    }
-}
-
-void Provider::add_activity(int client, uint64_t session, uint32_t status, std::string name,
-                            TestSource source, bool model_was_loaded, Clock::time_point now) {
-    record_incident(status, XSL_STAGE_NONE, source);
-    Activity row{};
-    row.sequence = ++activity_sequence_;
-    row.client = client;
-    row.session = session;
-    row.status = status;
-    row.name = std::move(name);
-    row.pending = status == XSL_OK;
-    row.source = source;
-    row.model_was_loaded = model_was_loaded;
-    row.progress.requested_at = now;
-    row.progress.microphone = source == TestSource::microphone;
-    if (row.pending && !row.progress.microphone) row.progress.processing_since = now;
-    history_.push_front(std::move(row));
-    if (history_.size() > 12) {
-        const auto oldest = std::find_if(history_.rbegin(), history_.rend(), [](const Activity& item) {
-            return !item.pending;
-        });
-        if (oldest != history_.rend()) history_.erase(std::prev(oldest.base()));
-    }
-}
-
-Activity* Provider::pending_activity(int client, uint64_t session) {
-    for (auto& row : history_)
-        if (row.pending && row.client == client && row.session == session) return &row;
-    return nullptr;
-}
-
-void Provider::cancel_activity(int client) {
-    for (auto& row : history_) {
-        if (!row.pending || row.client != client) continue;
-        row.pending = false;
-        row.status = XSL_CANCELLED;
-    }
-}
-
-bool Provider::file_request(FileRequest& pending, Json command, Clock::duration timeout) {
-    const auto ticket = ++next_ticket_;
-    command["ticket"] = ticket;
-    if (!process_.send(command)) {
-        record_incident(XSL_ENGINE_RESTARTING);
-        return false;
-    }
-    pending = {ticket, Clock::now() + timeout};
-    return true;
-}
-
-void Provider::scan() {
-    scan_deferred_ = bool(scan_ticket_) || bool(browse_ticket_) || bool(wav_ticket_);
-    if (scan_deferred_) return;
-    scan_error_ = !file_request(scan_ticket_, {{"type", "scan"}, {"path", folder_.u8string()},
-                                              {"catalog", catalog_}}, 90s);
-}
-
-void Provider::change_models_folder(std::string path, bool require_directory) {
-    folder_draft_ = path;
-    folder_picker_failed_ = false;
-    if (path == folder_.u8string()) {
-        scan();
-        return;
-    }
-    scan_error_ = !file_request(scan_ticket_, {{"type", "scan"}, {"path", path}, {"catalog", catalog_},
-                                              {"require_directory", require_directory}}, 90s);
-    if (!scan_error_) folder_change_ = std::move(path);
-}
-
-void Provider::identify(const std::string& path) {
-    profile_recovered_ = false;
-    model_error_ = !file_request(identify_ticket_, {{"type", "identify"}, {"path", path},
-                                                   {"catalog", catalog_}}, 3min);
-}
-
-std::string Provider::candidate_path(bool allow_previous) const {
-    std::string previous;
-    for (const auto& model : models_) {
-        if (model.value("state", "") == "candidate" && model.value("id", "") == selected_id_ &&
-            model.value("quant", "") == selected_quant_) {
-            const auto path = model.at("path").get<std::string>();
-            if (!model.value("previous", false)) return path;
-            if (allow_previous && previous.empty()) previous = path;
-        }
-    }
-    return previous;
 }
 
 void Provider::start_test(TestSource source, std::string wav) {
@@ -660,6 +395,7 @@ void Provider::start_test(TestSource source, std::string wav) {
                  broker_.model_state() == XSL_MODEL_READY, now);
     test_pending_ = test_status_ == XSL_OK;
     local_held_ = test_pending_ && source == TestSource::microphone;
+    if (local_held_) wake_flight_loop();
     listening_ = false;
 }
 

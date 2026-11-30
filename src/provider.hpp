@@ -1,7 +1,8 @@
 #pragma once
 
 #include "activity.hpp"
-#include "core.hpp"
+#include "engine_supervisor.hpp"
+#include "preferences_writer.hpp"
 #include "window.hpp"
 
 #include <XPLMMenus.h>
@@ -34,24 +35,6 @@ struct FileRequest {
     explicit operator bool() const { return id != 0; }
     bool matches(uint64_t ticket) const { return id != 0 && id == ticket; }
     bool expired(Clock::time_point now) const { return id != 0 && now >= deadline; }
-};
-
-class PreferencesWriter {
-public:
-    explicit PreferencesWriter(fs::path path);
-    ~PreferencesWriter();
-    bool failed() const { return failed_; }
-    void save(std::string contents);
-
-private:
-    void run();
-    fs::path path_;
-    std::mutex mutex_;
-    std::condition_variable changed_;
-    std::optional<std::string> pending_;
-    bool stopping_ = false;
-    std::atomic<bool> failed_{false};
-    std::thread worker_;
 };
 
 enum class TestSource { microphone, reference, wav };
@@ -95,17 +78,23 @@ private:
     static float tick_callback(float, float, int, void* owner);
     void record_incident(uint32_t status, uint32_t stage = XSL_STAGE_NONE,
                          TestSource source = TestSource::microphone);
-    void engine_started(bool started, Clock::time_point now);
     void restart_engine(bool recovery = false);
     void change_engine_mode(EngineMode mode);
     void reset_engine(uint32_t status, Clock::time_point now);
     bool engine_controls_busy() const;
     const char* engine_state_label() const;
     void clear_file_requests();
+    void expire_file_requests(Clock::time_point now);
     void notify_diagnostic(XPLMPluginID id);
     void refresh_language();
+    void sample_engine_memory(Clock::time_point now);
     float tick();
+    void wake_flight_loop();
+    bool receive_engine();
     void on_engine_event(const Json& message, Clock::time_point now);
+    void on_inference_event(InferenceEvent event, const Json& message, Clock::time_point now);
+    void on_file_event(const std::string& type, const Json& message, Clock::time_point now);
+    static bool usable_model(const Json& model);
     void dispatch_events();
     void add_activity(int client, uint64_t session, uint32_t status, std::string name,
                       TestSource source, bool model_was_loaded, Clock::time_point now);
@@ -118,11 +107,17 @@ private:
     static bool string_fields(const Json& value, std::initializer_list<const char*> fields);
     static bool valid_catalog_entry(const Json& entry);
     static Profile decode_profile(const Json& value);
+    Settings runtime_settings() const;
+    void commit_settings();
     void save_preferences();
+    void maintain_preferences(Clock::time_point now);
     bool file_request(FileRequest& pending, Json command, Clock::duration timeout);
     void scan();
     void change_models_folder(std::string path, bool require_directory);
-    void identify(const std::string& path);
+    bool identify(const std::string& path, bool force = false);
+    void select_startup_model();
+    void try_startup_model();
+    void finish_startup_model(uint32_t state);
     std::string candidate_path(bool allow_previous = true) const;
     const Json* selected_entry() const;
     std::string compute_label(const std::string& id) const;
@@ -130,6 +125,7 @@ private:
     static const char* status_label(uint32_t code);
     static const char* activity_status(uint32_t status, uint32_t stage, TestSource source);
     static const char* test_source_label(TestSource source);
+    static const char* latency_label(TestSource source);
     static void emphasized_text(const char* text, float extra_size = 3);
     static constexpr ImVec4 green_text{0.57f, 0.84f, 0.68f, 1};
     static constexpr ImVec4 amber_text{0.94f, 0.73f, 0.46f, 1};
@@ -161,14 +157,16 @@ private:
     void draw_diagnostic();
     void start_test(TestSource source, std::string wav = {});
     std::string microphone_label() const;
+    std::vector<std::pair<std::string, std::string>> engine_memory_fields() const;
     std::vector<std::pair<std::string, std::string>> diagnostic_fields() const;
+    std::vector<std::pair<std::string, std::string>> last_test_timing_fields() const;
+    std::string last_test_timing_summary() const;
 
     fs::path root_, preferences_, folder_;
     std::string folder_draft_;
     std::optional<std::string> folder_change_;
     PreferencesWriter writer_;
-    Process process_;
-    std::future<bool> engine_transition_;
+    EngineSupervisor engine_;
     Broker broker_;
     Window window_;
     std::unique_ptr<Window> micro_window_;
@@ -184,18 +182,27 @@ private:
     std::optional<bool> clipboard_result_;
     int xplane_version_ = 0, sdk_version_ = 0;
     EngineMode engine_mode_ = EngineMode::enabled;
-    int available_cpu_threads_ = 1, requested_cpu_threads_ = 1;
+    int available_cpu_threads_ = 1;
     bool manually_restarting_ = false;
     uint64_t activity_sequence_ = 0;
     std::vector<Delivery> pending_events_;
     Json catalog_ = Json::array(), models_ = Json::array(), microphones_ = Json::array(), compute_devices_ = Json::array();
-    Settings draft_;
-    int idle_minutes_draft_ = draft_.idle_minutes;
+    Settings preferences_settings_;
+    int idle_minutes_draft_ = preferences_settings_.idle_minutes;
     std::string selected_id_ = "parakeet-tdt-0.6b-v3", selected_quant_;
-    std::string startup_path_, persisted_profile_, download_state_, test_text_, engine_version_;
-    std::string persisted_good_path_, persisted_good_hash_;
+    std::string download_state_, test_text_, engine_version_;
+    struct StartupCandidate {
+        std::string path;
+        std::string expected_hash;
+    };
+    std::deque<StartupCandidate> startup_candidates_;
+    std::optional<StartupCandidate> startup_candidate_;
+    std::optional<Profile> startup_profile_;
+    Profile last_queued_good_;
     uint64_t next_ticket_ = 0, downloaded_ = 0, download_total_ = 0, test_session_ = 0;
-    FileRequest scan_ticket_, identify_ticket_, browse_ticket_, download_ticket_, wav_ticket_;
+    std::optional<ActivityProgress> last_capture_;
+    bool ticking_ = false, scan_truncated_ = false;
+    FileRequest scan_ticket_, identify_ticket_, browse_ticket_, download_ticket_, wav_ticket_, memory_ticket_;
     uint32_t engine_status_ = XSL_ENGINE_RESTARTING, test_status_ = XSL_OK;
     const char* engine_failure_ = nullptr;
     TestSource test_source_ = TestSource::microphone;
@@ -204,12 +211,15 @@ private:
     float test_level_ = 0;
     MicrophoneTest microphone_test_;
     bool microphone_panel_open_ = false, microphone_panel_requested_ = false;
-    Json last_monitoring_;
-    bool model_error_ = false, boot_selection_ = true, waiting_for_hello_ = false, shutting_down_ = false;
+    Json last_monitoring_, engine_memory_, last_test_timings_;
+    TestSource last_timed_test_source_ = TestSource::microphone;
+    Clock::time_point next_memory_sample_{};
+    bool model_error_ = false, boot_selection_ = true, shutting_down_ = false;
     bool model_picker_edited_ = false;
     bool local_held_ = false, test_pending_ = false, listening_ = false;
     bool scan_deferred_ = false, protocol_fault_ = false, profile_recovered_ = false;
-    Clock::time_point retry_at_{}, hello_deadline_{}, preferences_retry_at_{};
+    bool recovery_pending_ = false;
+    Clock::time_point preferences_retry_at_{};
 };
 
 } // namespace xsl

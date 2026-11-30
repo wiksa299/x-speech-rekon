@@ -1,4 +1,5 @@
 #include "models.hpp"
+#include "file_lock.hpp"
 
 #include <gguf.h>
 #include <ggml.h>
@@ -14,11 +15,44 @@
 #include <winhttp.h>
 #else
 #include <curl/curl.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#else
 #include <openssl/evp.h>
+#endif
 #endif
 
 namespace xsl {
 namespace {
+
+constexpr char download_lock[] = ".xsl-download.lock";
+constexpr char download_partial[] = ".xsl-download.part";
+
+bool remove_download_partial(const fs::path& path) {
+    std::error_code error;
+    const auto type = fs::symlink_status(path, error).type();
+    if (type == fs::file_type::not_found) return true;
+    return type == fs::file_type::regular && !error && fs::remove(path, error);
+}
+
+bool stale_download_partial(const fs::directory_entry& item, const Json& catalog) {
+    const auto filename = item.path().filename().u8string();
+    if (filename == download_partial) return true;
+    const auto separator = filename.rfind('.', filename.size() - 6);
+    if (separator == std::string::npos) return false;
+    const auto timestamp = std::string_view(filename).substr(separator + 1, filename.size() - separator - 6);
+    if (timestamp.empty() || timestamp.find_first_not_of("0123456789") != std::string_view::npos) return false;
+    const auto model = std::string_view(filename).substr(0, separator);
+    const bool known = std::any_of(catalog.begin(), catalog.end(), [&](const Json& entry) {
+        return entry.is_object() && entry.contains("file") && entry.at("file") == model;
+    });
+    if (!known) return false;
+    // Older builds did not lock the directory. Give any remaining transfers time to finish.
+    std::error_code error;
+    const auto modified = item.last_write_time(error);
+    return !error && fs::file_time_type::clock::now() - modified >= 24h;
+}
 
 #ifdef _WIN32
 struct Digest {
@@ -36,6 +70,13 @@ struct Digest {
         return hash && BCryptHashData(hash, reinterpret_cast<PUCHAR>(data), ULONG(size), 0) == 0;
     }
     bool finish(unsigned char* out) { return hash && BCryptFinishHash(hash, out, 32, 0) == 0; }
+};
+#elif defined(__APPLE__)
+struct Digest {
+    CC_SHA256_CTX context{};
+    bool ready = CC_SHA256_Init(&context) == 1;
+    bool add(char* data, size_t size) { return ready && CC_SHA256_Update(&context, data, CC_LONG(size)) == 1; }
+    bool finish(unsigned char* out) { return ready && CC_SHA256_Final(out, &context) == 1; }
 };
 #else
 struct Digest {
@@ -106,7 +147,7 @@ Json inspect(const fs::path& path, const Json& catalog) {
     const auto variant = meta(gguf, "stt.variant");
     std::string id;
     if (architecture == "parakeet" && variant == "tdt-0.6b-v2") id = parakeet_v2_id;
-    if (architecture == "parakeet" && variant == "tdt-0.6b-v3") id = "parakeet-tdt-0.6b-v3";
+    if (architecture == "parakeet" && variant == "tdt-0.6b-v3") id = parakeet_v3_id;
     if (architecture == "parakeet" && variant == nemotron_id) id = nemotron_id;
     if (architecture == "moonshine_streaming" && variant == moonshine_small_id) id = variant;
     if (architecture == "parakeet" && variant.empty()) {
@@ -238,8 +279,14 @@ bool get(const std::string& url, Transfer& transfer) {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
     if (!curl) return false;
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
-    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#ifdef __APPLE__
+    // The system libcurl on older macOS releases accepts the protocol bitmask.
+    if (curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, long(CURLPROTO_HTTPS)) != CURLE_OK ||
+        curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS, long(CURLPROTO_HTTPS)) != CURLE_OK) return false;
+#else
+    if (curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https") != CURLE_OK ||
+        curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https") != CURLE_OK) return false;
+#endif
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, 8L);
     curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);
@@ -269,29 +316,114 @@ bool get(const std::string& url, Transfer& transfer) {
 
 } // namespace
 
-Json scan_models(const fs::path& folder, const Json& catalog, const std::atomic<bool>& stop, bool require_directory) {
-    Json found = Json::array();
+std::optional<ModelScan::FileIdentity> ModelScan::file_identity(const fs::path& path) {
+#ifdef _WIN32
+    const auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION file{};
+    FILE_BASIC_INFO times{};
+    const bool valid = GetFileInformationByHandle(handle, &file) &&
+        GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof(times));
+    CloseHandle(handle);
+    if (!valid || (!file.nFileIndexHigh && !file.nFileIndexLow) ||
+        !times.LastWriteTime.QuadPart || !times.ChangeTime.QuadPart) return {};
+    return FileIdentity{file.dwVolumeSerialNumber, file.nFileIndexHigh, file.nFileIndexLow,
+        file.nFileSizeHigh, file.nFileSizeLow, uint64_t(times.LastWriteTime.QuadPart), uint64_t(times.ChangeTime.QuadPart)};
+#else
+    struct stat info{};
+    if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || !info.st_ino) return {};
+#ifdef __APPLE__
+    const auto modified = info.st_mtimespec, changed = info.st_ctimespec;
+#else
+    const auto modified = info.st_mtim, changed = info.st_ctim;
+#endif
+    return FileIdentity{uint64_t(info.st_dev), uint64_t(info.st_ino), uint64_t(info.st_size),
+        uint64_t(modified.tv_sec), uint64_t(modified.tv_nsec), uint64_t(changed.tv_sec), uint64_t(changed.tv_nsec)};
+#endif
+}
+
+static Json identify_candidate(Json model, const fs::path& path, const Json& catalog, const std::atomic<bool>& stop);
+
+Json ModelScan::scan(const fs::path& folder, const Json& catalog, const std::atomic<bool>& stop,
+                     bool require_directory, bool* truncated) {
+    verified_.clear();
+    catalog_ = catalog;
+    Json compatible = Json::array(), issues = Json::array();
     if (require_directory && !folder.is_absolute()) throw std::invalid_argument("Expected an absolute folder path");
     std::error_code ec;
     size_t visited = 0;
+    bool omitted = false;
     const auto options = require_directory ? fs::directory_options::none : fs::directory_options::skip_permission_denied;
-    for (fs::directory_iterator it(folder, options, ec), end;
-         !ec && it != end && !stop && visited < 2048 && found.size() < 64; it.increment(ec), ++visited) {
+    fs::directory_iterator it(folder, options, ec), end;
+    bool clean_partials = true;
+    for (; !ec && it != end && !stop && visited < 2048; it.increment(ec), ++visited) {
         std::error_code item_error;
-        if (it->path().extension() == ".part") continue;
-        Json model;
-        if (it->is_regular_file(item_error)) model = inspect(it->path(), catalog);
-        if (model.is_object()) found.push_back(std::move(model));
+        if (it->path().extension() == ".part") {
+            if (clean_partials && stale_download_partial(*it, catalog)) {
+                const FileLock lock(folder / download_lock);
+                if (lock) remove_download_partial(it->path());
+                else clean_partials = false;
+            }
+            continue;
+        }
+        if (it->path().filename() == download_lock || !it->is_regular_file(item_error)) continue;
+        auto model = inspect(it->path(), catalog);
+        if (!model.is_object()) continue;
+        if (model.value("state", "") == "candidate" &&
+            Profile{model.at("id"), {}, {}, {}, {}}.fluid()) {
+            const auto before = file_identity(it->path());
+            auto verified = identify_candidate(model, it->path(), catalog, stop);
+            if (verified.is_object()) {
+                if (before && compatible.size() < 64 && before == file_identity(it->path()))
+                    verified_.emplace(it->path(), VerifiedModel{*before, verified});
+                model = std::move(verified);
+                model["state"] = "verified";
+            } else {
+                model["state"] = "corrupt";
+            }
+        }
+        const auto state = model.value("state", "");
+        auto& group = state == "candidate" || state == "verified" ? compatible : issues;
+        if (group.size() < 64) group.push_back(std::move(model));
+        else omitted = true;
     }
+    if (stop || ec) verified_.clear();
     if (require_directory && ec) throw fs::filesystem_error("Could not scan models folder", folder, ec);
-    std::sort(found.begin(), found.end(), [](const auto& lhs, const auto& rhs) {
+    Json visible = Json::array();
+    size_t bytes = 0;
+    const auto append = [&](Json& items) {
+        for (auto& item : items) {
+            const auto size = item.dump(-1, ' ', false, Json::error_handler_t::replace).size() + 1;
+            if (bytes + size > max_frame - 1024) {
+                omitted = true;
+                continue;
+            }
+            bytes += size;
+            visible.push_back(std::move(item));
+        }
+    };
+    append(compatible);
+    append(issues);
+    if (truncated) *truncated = omitted || (!ec && it != end);
+    std::sort(visible.begin(), visible.end(), [](const auto& lhs, const auto& rhs) {
         return lhs.at("path") < rhs.at("path");
     });
-    return found;
+    return visible;
 }
 
-Json identify_model(const fs::path& path, const Json& catalog, const std::atomic<bool>& stop) {
-    auto model = inspect(path, catalog);
+Json ModelScan::identify(const fs::path& path, const Json& catalog, const std::atomic<bool>& stop, bool force) {
+    if (stop) return {};
+    const auto cached = verified_.find(path);
+    if (cached != verified_.end()) {
+        if (!force && catalog == catalog_ && file_identity(path) == cached->second.identity)
+            return cached->second.profile;
+        verified_.erase(cached);
+    }
+    return identify_candidate(inspect(path, catalog), path, catalog, stop);
+}
+
+static Json identify_candidate(Json model, const fs::path& path, const Json& catalog, const std::atomic<bool>& stop) {
     if (!model.is_object() || model.value("state", "") != "candidate") return {};
     const auto hash = file_digest(path, stop);
     if (hash.empty()) return {};
@@ -322,12 +454,20 @@ static std::string download_part(const fs::path& folder, const Json& entry,
                                  const std::atomic<bool>& stop, const std::function<void(uint64_t)>& progress) {
     std::error_code ec;
     const auto name = fs::u8path(entry.at("file").get<std::string>());
-    const auto final = folder / name;
-    if (fs::exists(final, ec) && file_digest(final, stop) == entry.at("sha256")) return "ok";
+    auto final = folder / name;
+    // Keep the user's existing file. Look for a previously verified alternate
+    // before downloading another copy.
+    for (unsigned alternate = 0; fs::exists(final, ec); ++alternate) {
+        if (fs::is_regular_file(final, ec) && fs::file_size(final, ec) == entry.at("bytes") &&
+            file_digest(final, stop) == entry.at("sha256")) return "ok";
+        if (stop) return "cancelled";
+        if (alternate == 64) return "exists";
+        const auto suffix = alternate ? "-verified-" + std::to_string(alternate) : "-verified";
+        final = folder / fs::u8path(name.stem().u8string() + suffix + name.extension().u8string());
+    }
+    if (ec) return "destination";
     if (stop) return "cancelled";
-    if (fs::exists(final, ec)) return "exists";
-    const auto temp = folder / fs::u8path(name.u8string() + "." +
-        std::to_string(Clock::now().time_since_epoch().count()) + ".part");
+    const auto temp = folder / download_partial;
     std::string status = "network";
     for (const auto& item : entry.at("urls")) {
         if (stop) break;
@@ -366,6 +506,8 @@ std::string download_model(const fs::path& folder, const Json& entry,
     std::error_code ec;
     fs::create_directories(folder, ec);
     if (ec) return "destination";
+    const FileLock lock(folder / download_lock);
+    if (!lock || !remove_download_partial(folder / download_partial)) return "destination";
     return download_part(folder, entry, stop, progress);
 }
 

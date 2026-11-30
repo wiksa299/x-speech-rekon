@@ -90,9 +90,13 @@ public:
     void transcribe_models(const fs::path& folder, const Json& catalog, const fs::path& wav,
                            const std::string& selection, bool microphone, std::string compute, const std::string& language,
                            int beam_width) {
-        if (compute == "vulkan") {
-            if (devices_.empty()) throw std::runtime_error("no Vulkan device available");
-            compute = devices_.front().at("id");
+        if (compute == "vulkan" || compute == "metal") {
+            const auto prefix = compute + "/";
+            const auto device = std::find_if(devices_.begin(), devices_.end(), [&](const Json& item) {
+                return item.at("id").get_ref<const std::string&>().compare(0, prefix.size(), prefix) == 0;
+            });
+            if (device == devices_.end()) throw std::runtime_error("no " + compute + " device available");
+            compute = device->at("id");
         }
         const auto device = std::find_if(devices_.begin(), devices_.end(), [&](const Json& item) {
             return item.at("id") == compute;
@@ -194,8 +198,12 @@ public:
             input.read(header, sizeof(header));
             output.write(header, input.gcount());
         }
+        for (int i = 0; i < 70; ++i)
+            std::ofstream(fixture / ("invalid-" + std::to_string(i) + ".gguf"), std::ios::binary) << "GGUF";
         send({{"type", "scan"}, {"path", fixture.u8string()}, {"catalog", catalog}});
-        const auto items = message("scan", 10s).at("items");
+        const auto scanned = message("scan", 10s);
+        if (!scanned.value("truncated", false)) throw std::runtime_error("missing scan limit indication");
+        const auto& items = scanned.at("items");
         bool valid = false, invalid = false;
         for (const auto& item : items) {
             valid |= item.value("id", "") == entry->at("id") && item.value("state", "") == "candidate";
@@ -302,7 +310,6 @@ int run(const std::vector<fs::path>& args) {
         Check check(engine);
         check.start();
         if (std::find(args.begin(), args.end(), fs::path("--probe")) != args.end()) {
-            check.start();
             std::cout << "Engine protocol 1 OK\n";
             return 0;
         }

@@ -1,5 +1,5 @@
 diff --git a/docs/extension-kinds.md b/docs/extension-kinds.md
-index c2df730c..0d3749b5 100644
+index c2df730c..ff39ef02 100644
 --- a/docs/extension-kinds.md
 +++ b/docs/extension-kinds.md
 @@ -51,6 +51,7 @@ parameter; existing kinds keep their slot for life.
@@ -7,17 +7,117 @@ index c2df730c..0d3749b5 100644
  | `0x54534653`   | `SFST` | `RUN`    | retired in 0.4 (was `TRANSCRIBE_EXT_KIND_SORTFORMER_STREAM`); never reuse | sortformer | - |
  | `0x52444653`   | `SFDR` | `DIARIZE_RUN` | `TRANSCRIBE_EXT_KIND_SORTFORMER_DIARIZE`   | sortformer   | `include/transcribe/sortformer.h` |
 +| `0x444C5358`   | `XSLD` | `RUN`    | `TRANSCRIBE_EXT_KIND_LISTEN_DECODE`              | parakeet, moonshine_streaming | `include/transcribe/listen.h` |
- 
+
  Empty rows reserved for future allocations:
- 
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index c0466d62..7fa7f04f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -343,6 +343,7 @@ ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev);
+ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev);
+ void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev);
+
++bool ggml_metal_device_process_gpu_memory(ggml_metal_device_t dev, uint64_t * bytes);
+ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total);
+ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op);
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index da2f0ace..783651e3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1511,6 +1511,14 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
+     }
+ }
+
++bool ggml_metal_device_process_gpu_memory(ggml_metal_device_t dev, uint64_t * bytes) {
++    if (@available(macOS 10.13, iOS 16.0, *)) {
++        *bytes = dev->mtl_device.currentAllocatedSize;
++        return true;
++    }
++    return false;
++}
++
+ static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_bfloat) {
+     GGML_ASSERT(op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID);
+
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index b71d591b..05419784 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -768,6 +768,12 @@ static void ggml_backend_metal_device_get_memory(ggml_backend_dev_t dev, size_t
+     ggml_metal_device_get_memory(ctx_dev, free, total);
+ }
+
++static bool ggml_backend_metal_process_gpu_memory(ggml_backend_dev_t dev, uint64_t * bytes, bool * shared) {
++    const auto device = static_cast<ggml_metal_device_t>(dev->context);
++    *shared = ggml_metal_device_get_props(device)->has_unified_memory;
++    return ggml_metal_device_process_gpu_memory(device, bytes);
++}
++
+ static enum ggml_backend_dev_type ggml_backend_metal_device_get_type(ggml_backend_dev_t dev) {
+     return GGML_BACKEND_DEVICE_TYPE_GPU;
+
+@@ -1055,6 +1061,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const
+     }
+     // generic fusion debugging API (ad-hoc proc-address mechanism, not part of the official
+     // ggml backend interface yet; a backend that adopts it exports these exact names)
++    if (strcmp(name, "ggml_backend_process_gpu_memory") == 0) {
++        return (void *) ggml_backend_metal_process_gpu_memory;
++    }
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *)ggml_backend_metal_fusion_get;
+     }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2d0ca690..ea225700 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -16667,6 +16667,27 @@ static void ggml_backend_vk_device_get_memory(ggml_backend_dev_t device, size_t
+     ggml_backend_vk_get_device_memory(ctx->device, free, total);
+ }
+
++static bool ggml_backend_vk_process_gpu_memory(ggml_backend_dev_t dev, uint64_t * bytes, bool * shared) {
++    const auto * ctx = static_cast<const ggml_backend_vk_device_context *>(dev->context);
++    if (!vk_instance.device_supports_membudget[ctx->device]) {
++        return false;
++    }
++    const auto physical = vk_instance.physical_devices[vk_instance.device_indices[ctx->device]];
++    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget;
++    vk::PhysicalDeviceMemoryProperties2 properties;
++    properties.pNext = &budget;
++    physical.getMemoryProperties2(&properties);
++
++    *bytes = 0;
++    *shared = ctx->is_integrated_gpu;
++    for (uint32_t i = 0; i < properties.memoryProperties.memoryHeapCount; ++i) {
++        if (*shared || (properties.memoryProperties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
++            *bytes += budget.heapUsage[i];
++        }
++    }
++    return true;
++}
++
+ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_buffer_type(ggml_backend_dev_t dev) {
+     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+     return ggml_backend_vk_buffer_type(ctx->device);
+@@ -17574,6 +17595,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+         return (void *) ggml_backend_vk_comm_allreduce_tensor;
+     }
+ #endif
++    if (strcmp(name, "ggml_backend_process_gpu_memory") == 0) {
++        return (void *) ggml_backend_vk_process_gpu_memory;
++    }
+     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+         return (void *) ggml_backend_vk_fusion_get;
+     }
 diff --git a/include/transcribe.h b/include/transcribe.h
-index 717b3cc9..da468782 100644
+index 629f1d6c..ca9e6a41 100644
 --- a/include/transcribe.h
 +++ b/include/transcribe.h
-@@ -2514,6 +2514,17 @@ TRANSCRIBE_API void transcribe_reset_timings(struct transcribe_session * session
- 
+@@ -2529,6 +2529,17 @@ TRANSCRIBE_API void transcribe_reset_timings(struct transcribe_session * session
+
  TRANSCRIBE_API const char * transcribe_full_text(const struct transcribe_session * session);
- 
+
 +/*
 + * Ranked text hypotheses for the current result. Index 0 is
 + * transcribe_full_text(); greedy decoders expose that one hypothesis.
@@ -34,10 +134,10 @@ index 717b3cc9..da468782 100644
   * diarization markers (moss `[0.48][S01]`, granite `[Speaker N]:`),
 diff --git a/include/transcribe/listen.h b/include/transcribe/listen.h
 new file mode 100644
-index 00000000..8a62c5fa
+index 00000000..8fe47e30
 --- /dev/null
 +++ b/include/transcribe/listen.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,28 @@
 +#pragma once
 +
 +#include <transcribe.h>
@@ -60,6 +160,9 @@ index 00000000..8a62c5fa
 +
 +TRANSCRIBE_API void transcribe_listen_decode_params_init(struct transcribe_listen_decode_params * params);
 +
++/* Estimate GPU memory allocated by this process on the given device. */
++TRANSCRIBE_API bool transcribe_listen_gpu_memory(transcribe_device_t device, uint64_t * bytes, bool * shared);
++
 +#ifdef __cplusplus
 +}
 +#endif
@@ -75,10 +178,10 @@ index 36619195..9a26b1f9 100644
 +                                    bool                              use_flash,
 +                                    bool                              compute_argmax) {
      DecoderBuild db{};
- 
+
      if (ctx == nullptr || n_tokens <= 0 || T_enc <= 0) {
 @@ -594,7 +595,7 @@ DecoderBuild build_decoder_graph_kv(ggml_context *                    ctx,
- 
+
      // Backend argmax over the last position when skipping log_softmax —
      // every step pass downloads a single int32 instead of full vocab logits.
 -    if (skip_log_softmax) {
@@ -97,11 +200,11 @@ index 74640477..5882c1f0 100644
 -                                    bool                              use_flash        = true);
 +                                    bool                              use_flash        = true,
 +                                    bool                              compute_argmax   = true);
- 
+
  // ---------------------------------------------------------------------------
  // Offline batched decode (B utterances). Mirrors src/arch/moonshine, with
 diff --git a/src/arch/moonshine_streaming/model.cpp b/src/arch/moonshine_streaming/model.cpp
-index 04e0c384..1dcafb75 100644
+index 04e0c384..101a4a02 100644
 --- a/src/arch/moonshine_streaming/model.cpp
 +++ b/src/arch/moonshine_streaming/model.cpp
 @@ -37,6 +37,9 @@
@@ -119,13 +222,13 @@ index 04e0c384..1dcafb75 100644
      // (first point it's available after hparams).
      m->caps.max_audio_ms = moonshine_streaming_max_audio_ms(m->hparams);
 +    set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY, m->tok.model_type() == "bpe");
- 
+
      gguf_init_params init_params{};
      init_params.no_alloc     = true;
 @@ -952,6 +956,52 @@ transcribe_status commit_cross_kv_from_host(MoonshineStreamingSession *
      return TRANSCRIBE_OK;
  }
- 
+
 +constexpr float k_vocabulary_boost       = 2.0f;
 +constexpr float k_initial_token_fraction = 0.30f;
 +
@@ -187,7 +290,7 @@ index 04e0c384..1dcafb75 100644
 @@ -1009,6 +1057,10 @@ transcribe_status decode_from_kv_cache(MoonshineStreamingSession *   cc,
      const int dur_budget = decode_generation_budget(hp, T_enc);
      const int gen_cap    = (dur_budget > 0 && (max_pos <= 0 || dur_budget < max_pos)) ? dur_budget : max_pos;
- 
+
 +    const auto           boost       = build_vocabulary_boost(*cm, params);
 +    const bool           use_boost   = !boost.empty();
 +    int                  boost_state = transcribe::PhraseBoost::root;
@@ -235,12 +338,12 @@ index 04e0c384..1dcafb75 100644
              }
 -            next_token = best_idx;
          }
- 
+
          cc->kv_cache.n    = n_past_in + n_tokens;
 @@ -2014,7 +2065,15 @@ void stream_reset(transcribe_session * session) {
      cc->stream_token_id_history.clear();
  }
- 
+
 +transcribe_status run_validate(const transcribe_session * session, const transcribe_run_params * params) {
 +    return transcribe::validate_listen_decode(params, false,
 +                                             transcribe_model_supports(session->model, TRANSCRIBE_FEATURE_VOCABULARY));
@@ -262,14 +365,14 @@ index 04e0c384..1dcafb75 100644
 +    if (n == 1 || !primary_is_gpu || has_vocabulary || transcribe::debug::enabled()) {
          return run_batch_serial(cc, pcm, n_samples, n, params);
      }
- 
+
 @@ -2425,6 +2485,7 @@ extern const Arch arch = {
      /* .stream_finalize  = */ stream_finalize,
      /* .stream_reset     = */ stream_reset,
      /* .accepts_ext_kind = */ accepts_ext_kind,
 +    /* .run_validate   = */ run_validate,
  };
- 
+
  }  // namespace transcribe::moonshine_streaming
 diff --git a/src/arch/parakeet/decoder.cpp b/src/arch/parakeet/decoder.cpp
 index d711bf3f..b7bd1e5c 100644
@@ -282,11 +385,11 @@ index d711bf3f..b7bd1e5c 100644
 +#include <memory>
  #include <utility>
  #include <vector>
- 
+
 @@ -1260,6 +1261,267 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights &      w,
      return TRANSCRIBE_OK;
  }
- 
+
 +// Experimental offline TDT beam for the cockpit benchmark.
 +namespace {
 +
@@ -599,9 +702,9 @@ index ba0e6253..49202a77 100644
 +    }
      eb.dumps.pre_encode_out = x;
      transcribe::debug::mark_tensor_for_dump(x);
- 
+
 diff --git a/src/arch/parakeet/model.cpp b/src/arch/parakeet/model.cpp
-index 8ade1bb1..c3afd835 100644
+index 8ade1bb1..aa7a6a55 100644
 --- a/src/arch/parakeet/model.cpp
 +++ b/src/arch/parakeet/model.cpp
 @@ -29,6 +29,7 @@
@@ -611,7 +714,7 @@ index 8ade1bb1..c3afd835 100644
 +#include "transcribe-listen-decode.h"
  #include "transcribe/parakeet.h"
  #include "weights.h"
- 
+
 @@ -826,46 +827,47 @@ static std::string flip_first_letter(const std::string & term) {
  static const transcribe::PhraseBoost * vocabulary_boost(ParakeetSession *             pc,
                                                          const ParakeetModel *         pm,
@@ -693,7 +796,7 @@ index 8ade1bb1..c3afd835 100644
  }
 @@ -903,14 +905,25 @@ static transcribe_status decode_and_populate(ParakeetSession *             pc,
      }
- 
+
      pc->raw_tokens.clear();
 -    const int64_t t_dec_start = ggml_time_us();
 +    std::vector<std::vector<TdtToken>> alternatives;
@@ -755,12 +858,12 @@ index 8ade1bb1..c3afd835 100644
 +    }
 +    return TRANSCRIBE_OK;
  }
- 
+
  }  // namespace
 @@ -3981,13 +4019,21 @@ void stream_reset(transcribe_session * session) {
      pc->stream_audio_input_samples = 0;
  }
- 
+
 -// Kind+slot probe. No run-slot extensions (always false on _RUN). On
 -// _STREAM: ChunkedLimited takes PARAKEET_STREAM, ChunkedLimitedWithRc
 -// takes PARAKEET_BUFFERED_STREAM, offline variants neither.
@@ -788,7 +891,7 @@ index 8ade1bb1..c3afd835 100644
      /* .accepts_ext_kind = */ accepts_ext_kind,
 +    /* .run_validate   = */ run_validate,
  };
- 
+
  }  // namespace transcribe::parakeet
 diff --git a/src/arch/parakeet/parakeet.h b/src/arch/parakeet/parakeet.h
 index 9d2fee81..1b0a26dc 100644
@@ -800,7 +903,7 @@ index 9d2fee81..1b0a26dc 100644
      std::vector<std::string> boost_terms;
 +    float                    boost_weight = -1.0f;
      transcribe::PhraseBoost  boost;
- 
+
      // Multitalker bundle scratch: streaming-diarizer AOSC/FIFO state for
 diff --git a/src/arch/parakeet/weights.cpp b/src/arch/parakeet/weights.cpp
 index 4247ec7c..00d857e6 100644
@@ -809,7 +912,7 @@ index 4247ec7c..00d857e6 100644
 @@ -850,15 +850,35 @@ constexpr const char * kTag = kFamilyTag;
          (slot) = _t;                                                                                           \
      } while (0)
- 
+
 -#define GET_LIN(slot, name, ...)                                                                                 \
 -    do {                                                                                                         \
 -        ggml_tensor * _t = transcribe::weights::find_tensor(ctx_meta, (name), { TRANSCRIBE_QUANT_LINEAR_TYPES }, \
@@ -825,7 +928,7 @@ index 4247ec7c..00d857e6 100644
 +            return TRANSCRIBE_ERR_GGUF;                                                                  \
 +        (slot) = _t;                                                                                     \
      } while (0)
- 
+
 +// Pointwise coefficients may be stored as a packed [input, output] matrix.
 +static ggml_tensor * pointwise(ggml_context * ctx, const char * name, int64_t input, int64_t output) {
 +    auto * tensor = ggml_get_tensor(ctx, name);
@@ -847,12 +950,12 @@ index 4247ec7c..00d857e6 100644
 +}
 +
  }  // namespace
- 
+
  transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
 @@ -918,6 +938,22 @@ transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
      GET_LIN(weights.pre_encode.out_w, "enc.pre_encode.out.weight", pre_encode_in, d_model);
      GET_F32(weights.pre_encode.out_b, "enc.pre_encode.out.bias", d_model);
- 
+
 +    if (has_fluid_insert(ctx_meta)) {
 +        if (hp.head_kind != HeadKind::TDT || hp.enc_att_context_style != ParakeetHParams::AttContextStyle::Regular) {
 +            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet: Fluid residual block requires an offline TDT model");
@@ -897,7 +1000,7 @@ index 885dfea5..1077806e 100644
 @@ -414,6 +414,18 @@ struct ParakeetVadHead {
      ggml_tensor * out_b  = nullptr;  // [1]
  };
- 
+
 +struct ParakeetFluidInsert {
 +    static constexpr int kernel_size = 15;
 +    ggml_tensor * norm_w = nullptr;
@@ -919,7 +1022,7 @@ index 885dfea5..1077806e 100644
      ParakeetVadHead                vad;          // populated when hp.has_vad_head
 +    ParakeetFluidInsert            fluid;        // optional residual block after subsampling
  };
- 
+
  // Walk the canonical tensor list, look up each tensor by name, validate
 diff --git a/src/conformer/conformer.cpp b/src/conformer/conformer.cpp
 index 9b6c2ded..4cca70e4 100644
@@ -933,29 +1036,24 @@ index 9b6c2ded..4cca70e4 100644
 +    const bool packed_pw1 = ggml_is_quantized(b.conv_pw1_w->type);
 +    const bool packed_pw2 = ggml_is_quantized(b.conv_pw2_w->type);
 +    const bool direct_pw  = policy.direct_pw || B > 1 || packed_pw1 || packed_pw2;
- 
+
      if (direct_pw) {
          // Pointwise conv 1 as direct mul_mat in [d_model, T, B] layout.
-@@ -375,7 +377,7 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
-         // Force F32 accumulation for F16 weights (see mul_mat_f32acc in
-         // causal_lm.cpp for the CUDA COMPUTE_16F saturation rationale).
+@@ -377,5 +379,5 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
          {
 -            ggml_tensor * pw1 = ggml_reshape_2d(ctx, b.conv_pw1_w, d_model, 2 * d_model);
 +            ggml_tensor * pw1 = packed_pw1 ? b.conv_pw1_w : ggml_reshape_2d(ctx, b.conv_pw1_w, d_model, 2 * d_model);
              x                 = ggml_mul_mat(ctx, pw1, x);  // [2*d_model, T, B]
              if (b.conv_pw1_w->type == GGML_TYPE_F16) {
                  ggml_prec_set_acc(x, GGML_PREC_F32);
-@@ -527,7 +529,7 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
- 
-         // Pointwise conv 2 as direct mul_mat in [d_model, T] layout. See
-         // the pw1 comment above for the F16 / CUDA COMPUTE_16F rationale.
+@@ -530,4 +532,4 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
 -        ggml_tensor * pw2 = ggml_reshape_2d(ctx, b.conv_pw2_w, d_model, d_model);
 +        ggml_tensor * pw2 = packed_pw2 ? b.conv_pw2_w : ggml_reshape_2d(ctx, b.conv_pw2_w, d_model, d_model);
          x                 = ggml_mul_mat(ctx, pw2, x);
          if (b.conv_pw2_w->type == GGML_TYPE_F16) {
              ggml_prec_set_acc(x, GGML_PREC_F32);
 diff --git a/src/transcribe-asr.cpp b/src/transcribe-asr.cpp
-index ffbfa0c2..05d92774 100644
+index ffbfa0c2..11f699e7 100644
 --- a/src/transcribe-asr.cpp
 +++ b/src/transcribe-asr.cpp
 @@ -25,6 +25,7 @@
@@ -963,13 +1061,13 @@ index ffbfa0c2..05d92774 100644
  #include "transcribe-tokenizer.h"
  #include "transcribe.h"
 +#include "transcribe/listen.h"
- 
+
  #include <algorithm>
  #include <climits>
 @@ -303,6 +304,17 @@ extern "C" void transcribe_session_params_init(struct transcribe_session_params
      transcribe::init_sized(p);
  }
- 
+
 +extern "C" void transcribe_listen_decode_params_init(struct transcribe_listen_decode_params * params) {
 +    if (params == nullptr) {
 +        return;
@@ -995,7 +1093,7 @@ index ffbfa0c2..05d92774 100644
 @@ -1873,6 +1886,17 @@ extern "C" const char * transcribe_full_text(const struct transcribe_session * s
      return session->full_text.c_str();
  }
- 
+
 +extern "C" int transcribe_n_hypotheses(const struct transcribe_session * session) {
 +    return session && session->has_result ? 1 + static_cast<int>(session->alternative_texts.size()) : 0;
 +}
@@ -1010,71 +1108,9 @@ index ffbfa0c2..05d92774 100644
  extern "C" const char * transcribe_raw_text(const struct transcribe_session * session) {
      if (session == nullptr || !session->has_result) {
          return "";
-diff --git a/src/transcribe-model.cpp b/src/transcribe-model.cpp
-index 8bf79f23..c34612f3 100644
---- a/src/transcribe-model.cpp
-+++ b/src/transcribe-model.cpp
-@@ -30,6 +30,7 @@ void transcribe_session::clear_result() {
-     segments.clear();
-     speaker_segments.clear();
-     full_text.clear();
-+    alternative_texts.clear();
-     raw_text.clear();
-     detected_language.clear();
-     result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
-diff --git a/src/transcribe-phrase-boost.cpp b/src/transcribe-phrase-boost.cpp
-index c1733659..126a19cf 100644
---- a/src/transcribe-phrase-boost.cpp
-+++ b/src/transcribe-phrase-boost.cpp
-@@ -23,6 +23,10 @@ int PhraseBoost::child(int state, int32_t token) const {
- }
- 
- void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float score) {
-+    build(phrases, score, 0.0f);
-+}
-+
-+void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float score, float first_token_score) {
-     nodes_.assign(1, Node{});
-     edges_.clear();
-     score_ = score;
-@@ -39,7 +43,7 @@ void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float
-             if (next < 0) {
-                 next = static_cast<int>(nodes_.size());
-                 Node node;
--                node.earned = nodes_[static_cast<size_t>(state)].earned + (state == root ? 0.0f : score);
-+                node.earned = nodes_[static_cast<size_t>(state)].earned + (state == root ? first_token_score : score);
-                 nodes_.push_back(node);
-                 end.push_back(false);
-                 auto & c = nodes_[static_cast<size_t>(state)].children;
-diff --git a/src/transcribe-phrase-boost.h b/src/transcribe-phrase-boost.h
-index 37591179..286fd53f 100644
---- a/src/transcribe-phrase-boost.h
-+++ b/src/transcribe-phrase-boost.h
-@@ -35,6 +35,9 @@ class PhraseBoost {
-     // model has begun it, and nothing is started for it.
-     void build(const std::vector<std::vector<int32_t>> & phrases, float score);
- 
-+    // Optionally apply a smaller initial boost, including single-token terms.
-+    void build(const std::vector<std::vector<int32_t>> & phrases, float score, float first_token_score);
-+
-     bool empty() const { return nodes_.size() <= 1; }
- 
-     static constexpr int root = 0;
-@@ -49,6 +52,11 @@ class PhraseBoost {
-     // The score emitting `token` from `state` earns (what apply adds to it).
-     float delta(int state, int32_t token) const;
- 
-+    float unfinished_bonus(int state) const {
-+        const auto & node = nodes_[state];
-+        return node.earned - node.locked;
-+    }
-+
-     struct Edge {
-         int32_t token;
-         int     target;
 diff --git a/src/transcribe-listen-decode.h b/src/transcribe-listen-decode.h
 new file mode 100644
-index 00000000..464cc974
+index 00000000..9272a355
 --- /dev/null
 +++ b/src/transcribe-listen-decode.h
 @@ -0,0 +1,43 @@
@@ -1121,6 +1157,68 @@ index 00000000..464cc974
 +}
 +
 +}  // namespace transcribe
+diff --git a/src/transcribe-model.cpp b/src/transcribe-model.cpp
+index 8bf79f23..c34612f3 100644
+--- a/src/transcribe-model.cpp
++++ b/src/transcribe-model.cpp
+@@ -30,6 +30,7 @@ void transcribe_session::clear_result() {
+     segments.clear();
+     speaker_segments.clear();
+     full_text.clear();
++    alternative_texts.clear();
+     raw_text.clear();
+     detected_language.clear();
+     result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
+diff --git a/src/transcribe-phrase-boost.cpp b/src/transcribe-phrase-boost.cpp
+index c1733659..126a19cf 100644
+--- a/src/transcribe-phrase-boost.cpp
++++ b/src/transcribe-phrase-boost.cpp
+@@ -23,6 +23,10 @@ int PhraseBoost::child(int state, int32_t token) const {
+ }
+
+ void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float score) {
++    build(phrases, score, 0.0f);
++}
++
++void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float score, float first_token_score) {
+     nodes_.assign(1, Node{});
+     edges_.clear();
+     score_ = score;
+@@ -39,7 +43,7 @@ void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float
+             if (next < 0) {
+                 next = static_cast<int>(nodes_.size());
+                 Node node;
+-                node.earned = nodes_[static_cast<size_t>(state)].earned + (state == root ? 0.0f : score);
++                node.earned = nodes_[static_cast<size_t>(state)].earned + (state == root ? first_token_score : score);
+                 nodes_.push_back(node);
+                 end.push_back(false);
+                 auto & c = nodes_[static_cast<size_t>(state)].children;
+diff --git a/src/transcribe-phrase-boost.h b/src/transcribe-phrase-boost.h
+index 37591179..286fd53f 100644
+--- a/src/transcribe-phrase-boost.h
++++ b/src/transcribe-phrase-boost.h
+@@ -35,6 +35,9 @@ class PhraseBoost {
+     // model has begun it, and nothing is started for it.
+     void build(const std::vector<std::vector<int32_t>> & phrases, float score);
+
++    // Optionally apply a smaller initial boost, including single-token terms.
++    void build(const std::vector<std::vector<int32_t>> & phrases, float score, float first_token_score);
++
+     bool empty() const { return nodes_.size() <= 1; }
+
+     static constexpr int root = 0;
+@@ -49,6 +52,11 @@ class PhraseBoost {
+     // The score emitting `token` from `state` earns (what apply adds to it).
+     float delta(int state, int32_t token) const;
+
++    float unfinished_bonus(int state) const {
++        const auto & node = nodes_[state];
++        return node.earned - node.locked;
++    }
++
+     struct Edge {
+         int32_t token;
+         int     target;
 diff --git a/src/transcribe-session.h b/src/transcribe-session.h
 index 8f4ff964..4b035af5 100644
 --- a/src/transcribe-session.h
@@ -1156,7 +1254,7 @@ index df44330f..ba6e9d7f 100644
 @@ -501,6 +501,64 @@ transcribe_status Tokenizer::encode_sentencepiece_bpe(const std::string &    tex
      lo = std::max(lo, 0);
      hi = (hi < 0 || hi > n_vocab) ? n_vocab : hi;
- 
+
 +    SentencePieceLookup pieces;
 +    const int32_t       unk = prepare_sentencepiece_lookup(lo, hi, pieces);
 +    return encode_sentencepiece_with_lookup(text, out_ids, pieces, unk, remove_extra_whitespaces);
@@ -1221,7 +1319,7 @@ index df44330f..ba6e9d7f 100644
 @@ -563,27 +621,6 @@ transcribe_status Tokenizer::encode_sentencepiece_bpe(const std::string &    tex
          i = j;
      }
- 
+
 -    // Mergeable pieces in range; a lower id is a higher merge priority (a
 -    // SentencePiece BPE score is minus the merge rank, and pieces are stored
 -    // in rank order). Control / unknown pieces never match text.
@@ -1253,7 +1351,7 @@ index d3ac9146..a4310e5f 100644
 @@ -222,6 +222,11 @@ class Tokenizer {
                                                 int                    hi,
                                                 bool                   remove_extra_whitespaces) const;
- 
+
 +    // Encode several full-vocabulary terms with one prepared lookup table.
 +    transcribe_status encode_sentencepiece_bpe_batch(const std::vector<std::string> &    texts,
 +                                                     std::vector<std::vector<int32_t>> & out_ids,
@@ -1274,3 +1372,35 @@ index d3ac9146..a4310e5f 100644
      enum class DecodeMode {
          SentencePiece,
          Gpt2ByteUnicode,
+diff --git a/src/transcribe.cpp b/src/transcribe.cpp
+index 27c8475f..9e7b015a 100644
+--- a/src/transcribe.cpp
++++ b/src/transcribe.cpp
+@@ -15,6 +15,7 @@
+ // streaming, results; transcribe-asr.cpp), GGUF reading (transcribe-loader),
+ // and per-family load / context / run code (src/arch/<family>/...).
+
++#include "transcribe/listen.h"
+ #include "transcribe.h"
+
+ #include "arch/silero_vad/silero_vad.h"
+@@ -1259,6 +1260,19 @@ extern "C" transcribe_status transcribe_device_get_info(transcribe_device_t
+     return api_guard_status("transcribe_device_get_info", [&] { return transcribe_device_get_info_impl(device, out); });
+ }
+
++extern "C" bool transcribe_listen_gpu_memory(transcribe_device_t device, uint64_t * bytes, bool * shared) {
++    return api_guard_value("transcribe_listen_gpu_memory", false, [&] {
++        const auto dev = device_from_handle(device);
++        if (dev == nullptr || bytes == nullptr || shared == nullptr) {
++            return false;
++        }
++        using usage_fn = bool (*)(ggml_backend_dev_t, uint64_t *, bool *);
++        const auto reg = ggml_backend_dev_backend_reg(dev);
++        const auto usage = reinterpret_cast<usage_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_process_gpu_memory"));
++        return usage != nullptr && usage(dev, bytes, shared);
++    });
++}
++
+ extern "C" bool transcribe_backend_available(transcribe_backend_request kind) {
+     // Raw read before any enum-typed load (see enum_field_raw): the lambda
+     // must not read `kind` as an enum, or an unknown probe value is UB.

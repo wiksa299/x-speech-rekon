@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <utility>
 
@@ -12,15 +13,40 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
 extern char** environ;
+#endif
 #endif
 
 namespace xsl {
+
+namespace {
+constexpr size_t inbox_capacity = 128;
+constexpr size_t telemetry_limit = 32;
+
+struct TelemetryKey {
+    enum class Kind { level, download_progress };
+    Kind kind;
+    uint64_t id;
+};
+
+std::optional<TelemetryKey> telemetry_key(const Json& message) {
+    const auto& type = message.at("type");
+    const bool level = type == "level";
+    if (!level && type != "download_progress") return std::nullopt;
+    const auto key = message.find(level ? "session" : "ticket");
+    if (key == message.end() || !key->is_number_unsigned() || *key == 0) return std::nullopt;
+    return TelemetryKey{level ? TelemetryKey::Kind::level : TelemetryKey::Kind::download_progress, key->get<uint64_t>()};
+}
+} // namespace
 
 #ifdef _WIN32
 using Pipe = HANDLE;
@@ -37,8 +63,9 @@ static void close_pipe(Pipe& pipe) {
 #endif
 
 struct Process::Impl {
-    explicit Impl(fs::path executable) : path(std::move(executable)) {}
+    explicit Impl(fs::path executable, Mode process_mode) : path(std::move(executable)), mode(process_mode) {}
     fs::path path;
+    Mode mode;
     Pipe from_engine = no_pipe;
     Pipe to_engine = no_pipe;
 #ifdef _WIN32
@@ -46,22 +73,28 @@ struct Process::Impl {
     HANDLE job = nullptr;
 #else
     pid_t child = -1;
+    Pipe wake[2] = {no_pipe, no_pipe};
+    bool wait_for_pipe(Pipe pipe, short events) const;
 #endif
     std::thread reader;
     std::thread writer;
     std::mutex mutex;
     std::condition_variable available;
     std::deque<std::string> outbound;
-    std::vector<Json> inbound;
+    std::vector<EngineFrame> inbound;
+    fs::path scratch;
     std::atomic<bool> dead{true};
+    bool invalid_protocol = false;
 
     bool spawn();
-    void terminate();
+    void terminate(std::chrono::milliseconds grace);
     void read_messages();
     void write_messages();
-    void fail() {
+    bool enqueue_frame(EngineFrame frame);
+    void fail(bool invalid = false) {
         {
             std::lock_guard lock(mutex);
+            invalid_protocol |= invalid;
             dead = true;
         }
         available.notify_all();
@@ -100,6 +133,7 @@ bool Process::Impl::spawn() {
                     PROCESS_INFORMATION process{};
                     auto executable = path.wstring();
                     auto command = L"\"" + executable + L"\"";
+                    if (mode == Mode::preferences) command += L" --write-preferences";
                     if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation,
                                                        &limits, sizeof(limits)) &&
                         CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
@@ -122,11 +156,11 @@ bool Process::Impl::spawn() {
     return success;
 }
 
-void Process::Impl::terminate() {
+void Process::Impl::terminate(std::chrono::milliseconds grace) {
     if (child) {
-        if (WaitForSingleObject(child, 200) == WAIT_TIMEOUT) {
-            TerminateProcess(child, 1);
-            WaitForSingleObject(child, 500);
+        if (WaitForSingleObject(child, static_cast<DWORD>(grace.count())) != WAIT_OBJECT_0) {
+            if (!job || !TerminateJobObject(job, 1)) TerminateProcess(child, 1);
+            WaitForSingleObject(child, mode == Mode::preferences ? 50 : 500);
         }
         close_pipe(child);
     }
@@ -134,26 +168,48 @@ void Process::Impl::terminate() {
 }
 
 #else
+static bool pipe_cloexec(int (&ends)[2]) {
+#ifdef __APPLE__
+    return pipe(ends) == 0 && fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 &&
+           fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0;
+#else
+    return pipe2(ends, O_CLOEXEC) == 0;
+#endif
+}
+
 bool Process::Impl::spawn() {
+    if (child >= 0) return false; // A cancelled storage operation may still be completing in the kernel.
     int input[2] = {-1, -1};
     int output[2] = {-1, -1};
     bool success = false;
-    if (pipe2(input, O_CLOEXEC) == 0 && pipe2(output, O_CLOEXEC) == 0) {
+    if (pipe_cloexec(input) && pipe_cloexec(output)) {
         posix_spawn_file_actions_t actions;
         if (posix_spawn_file_actions_init(&actions) == 0) {
+            posix_spawnattr_t attributes;
+            const bool attr_ready = posix_spawnattr_init(&attributes) == 0;
             auto executable = path.string();
-            char* args[] = {executable.data(), nullptr};
-            if (posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO) == 0 &&
+            char preferences_arg[] = "--write-preferences";
+            char* args[] = {executable.data(), mode == Mode::preferences ? preferences_arg : nullptr, nullptr};
+            if (attr_ready && posix_spawnattr_setpgroup(&attributes, 0) == 0 &&
+                posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) == 0 &&
+                (mode == Mode::engine || (pipe_cloexec(wake) && fcntl(input[1], F_SETFL, O_NONBLOCK) == 0)) &&
+                posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO) == 0 &&
                 posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO) == 0 &&
                 posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0) {
                 pid_t pid = -1;
-                if (posix_spawn(&pid, executable.c_str(), &actions, nullptr, args, environ) == 0) {
+#ifdef __APPLE__
+                auto* environment = *_NSGetEnviron();
+#else
+                auto* environment = environ;
+#endif
+                if (posix_spawn(&pid, executable.c_str(), &actions, &attributes, args, environment) == 0) {
                     child = pid;
                     to_engine = std::exchange(input[1], no_pipe);
                     from_engine = std::exchange(output[0], no_pipe);
                     success = true;
                 }
             }
+            if (attr_ready) posix_spawnattr_destroy(&attributes);
             posix_spawn_file_actions_destroy(&actions);
         }
     }
@@ -162,20 +218,70 @@ bool Process::Impl::spawn() {
     return success;
 }
 
-void Process::Impl::terminate() {
+void Process::Impl::terminate(std::chrono::milliseconds grace) {
     if (child < 0) return;
-    auto result = waitpid(child, nullptr, WNOHANG);
-    for (int i = 0; result == 0 && i < 10; ++i) {
-        std::this_thread::sleep_for(10ms);
-        result = waitpid(child, nullptr, WNOHANG);
+    const auto deadline = Clock::now() + grace;
+    bool owned = true;
+    for (;;) {
+        siginfo_t status{};
+        const auto result = waitid(P_PID, static_cast<id_t>(child), &status, WEXITED | WNOHANG | WNOWAIT);
+        if (result < 0 && errno == ECHILD) { owned = false; break; }
+        if ((result == 0 && status.si_pid) || Clock::now() >= deadline) break;
+        if (result == 0 || errno != EINTR) std::this_thread::sleep_for(5ms);
     }
-    if (result == 0 || (result < 0 && errno == EINTR)) {
-        kill(child, SIGKILL);
-        while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+    // Keep the group ID reserved until any dialog descendants have been stopped.
+    if (owned) {
+        if (kill(-child, SIGKILL) != 0) kill(child, SIGKILL);
+        const auto reap_deadline = Clock::now() + 50ms;
+        for (;;) {
+            const auto result = waitpid(child, nullptr, mode == Mode::preferences ? WNOHANG : 0);
+            if (result > 0 || (result < 0 && errno == ECHILD)) break;
+            if (mode == Mode::preferences && Clock::now() >= reap_deadline) return;
+            if (result < 0 && errno != EINTR) break;
+            if (result == 0) std::this_thread::sleep_for(1ms);
+        }
     }
     child = -1;
 }
+
+bool Process::Impl::wait_for_pipe(Pipe pipe, short events) const {
+    pollfd descriptors[] = {{pipe, events, 0}, {wake[0], POLLIN, 0}};
+    int result;
+    do { result = poll(descriptors, 2, -1); } while (result < 0 && errno == EINTR);
+    return result > 0 && !descriptors[1].revents;
+}
 #endif
+
+bool Process::Impl::enqueue_frame(EngineFrame frame) {
+    std::lock_guard lock(mutex);
+    const auto incoming = telemetry_key(frame.message);
+    if (!incoming && inbound.size() < inbox_capacity) {
+        inbound.push_back(std::move(frame));
+        return true;
+    }
+    auto oldest_sample = inbound.end();
+    auto previous_sample = inbound.end();
+    size_t sample_count = 0;
+    for (auto it = inbound.begin(); it != inbound.end(); ++it) {
+        const auto key = telemetry_key(it->message);
+        if (!key) continue;
+        if (oldest_sample == inbound.end()) oldest_sample = it;
+        if (incoming && incoming->kind == key->kind && incoming->id == key->id) {
+            previous_sample = it;
+            break;
+        }
+        ++sample_count;
+    }
+    if (previous_sample != inbound.end()) {
+        // Keep the remaining frames in arrival order, including confirmations and results.
+        inbound.erase(previous_sample);
+    } else if (inbound.size() >= inbox_capacity || (incoming && sample_count >= telemetry_limit)) {
+        if (oldest_sample != inbound.end()) inbound.erase(oldest_sample);
+        else return incoming.has_value(); // Drop telemetry when all the space is needed for reliable frames.
+    }
+    inbound.push_back(std::move(frame));
+    return true;
+}
 
 void Process::Impl::read_messages() {
     std::string pending;
@@ -185,6 +291,7 @@ void Process::Impl::read_messages() {
         DWORD count = 0;
         if (!ReadFile(from_engine, buffer, sizeof(buffer), &count, nullptr) || !count) break;
 #else
+        if (mode == Mode::preferences && !wait_for_pipe(from_engine, POLLIN)) break;
         const auto count = read(from_engine, buffer, sizeof(buffer));
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) break;
@@ -196,14 +303,13 @@ void Process::Impl::read_messages() {
                 if (pending.size() > max_frame) { invalid = true; break; }
                 continue;
             }
+            const auto received = Clock::now();
             auto message = Json::parse(pending, nullptr, false);
             pending.clear();
             if (!message.is_object() || !message.contains("type") || !message["type"].is_string()) { invalid = true; break; }
-            std::lock_guard lock(mutex);
-            if (inbound.size() >= 128) { invalid = true; break; }
-            inbound.push_back(std::move(message));
+            if (!enqueue_frame({std::move(message), received})) { invalid = true; break; }
         }
-        if (invalid) break;
+        if (invalid) { fail(true); return; }
     }
     fail();
 }
@@ -231,8 +337,10 @@ void Process::Impl::write_messages() {
             if (!WriteFile(to_engine, next.data() + offset, DWORD(next.size() - offset), &count, nullptr) ||
                 !count) { fail(); break; }
 #else
+            if (mode == Mode::preferences && !wait_for_pipe(to_engine, POLLOUT)) break;
             const auto count = write(to_engine, next.data() + offset, next.size() - offset);
             if (count < 0 && errno == EINTR) continue;
+            if (count < 0 && errno == EAGAIN && mode == Mode::preferences) continue;
             if (count <= 0) { fail(); break; }
 #endif
             offset += size_t(count);
@@ -240,18 +348,33 @@ void Process::Impl::write_messages() {
     }
 }
 
-Process::Process(fs::path executable) : impl_(std::make_unique<Impl>(fs::absolute(executable))) {}
+Process::Process(fs::path executable, Mode mode) : impl_(std::make_unique<Impl>(fs::absolute(executable), mode)) {}
 Process::~Process() { stop(); }
 
 bool Process::start() {
     stop();
     auto& state = *impl_;
+    std::error_code error;
+    const auto temporary = state.mode == Mode::engine ? fs::temp_directory_path(error) : fs::path{};
+    if (!temporary.empty() && !error) {
+#ifdef _WIN32
+        std::random_device random;
+        for (int attempt = 0; attempt < 8 && state.scratch.empty(); ++attempt) {
+            const auto folder = temporary / ("xsl-engine-" + std::to_string(random()) + "-" + std::to_string(random()));
+            if (fs::create_directory(folder, error)) state.scratch = folder;
+        }
+#else
+        auto pattern = (temporary / "xsl-engine-XXXXXX").string();
+        if (mkdtemp(pattern.data())) state.scratch = fs::path(pattern);
+#endif
+    }
     if (!state.spawn()) {
         stop();
         return false;
     }
     {
         std::lock_guard lock(state.mutex);
+        state.invalid_protocol = false;
         state.dead = false;
     }
     try {
@@ -265,23 +388,37 @@ bool Process::start() {
 }
 
 bool Process::send(const Json& message) {
-    auto line = wire_frame(message);
     auto& state = *impl_;
-    std::lock_guard lock(state.mutex);
     const auto type = message.value("type", "");
-    const bool control = type == "end" || type == "cancel" || type == "shutdown" || type == "cancel_download" ||
-        type == "mic_stop" || type == "mic_clear";
-    if (state.dead || line.empty() || state.outbound.size() >= (control ? 68u : 64u)) return false;
+    auto line = wire_frame(message);
+    std::lock_guard lock(state.mutex);
+    if (state.dead) return false;
+    if (type == "configure" && !state.scratch.empty()) {
+        auto configuration = message;
+        configuration["scratch"] = state.scratch.u8string();
+        line = wire_frame(configuration);
+    }
+    const bool control = type == "end" || type == "cancel" || type == "shutdown" ||
+        type == "mic_stop" || type == "mic_clear" || type == "cancel_file";
+    if (line.empty() || state.outbound.size() >= (control ? 68u : 64u)) return false;
     state.outbound.push_back(std::move(line));
     state.available.notify_one();
     return true;
 }
 
-std::vector<Json> Process::receive() {
+EngineInbox Process::drain() {
     auto& state = *impl_;
     std::lock_guard lock(state.mutex);
+    EngineInbox inbox{{}, state.dead, state.invalid_protocol};
+    inbox.frames.swap(state.inbound);
+    return inbox;
+}
+
+std::vector<Json> Process::receive() {
+    auto inbox = drain();
     std::vector<Json> messages;
-    messages.swap(state.inbound);
+    messages.reserve(inbox.frames.size());
+    for (auto& frame : inbox.frames) messages.push_back(std::move(frame.message));
     return messages;
 }
 
@@ -289,20 +426,47 @@ bool Process::failed() const { return impl_->dead; }
 
 void Process::stop() {
     auto& state = *impl_;
-    if (!state.dead && state.writer.joinable()) {
-        send({{"type", "shutdown"}});
+    const bool graceful = state.mode == Mode::engine && !state.dead && state.writer.joinable() &&
+                          send({{"type", "shutdown"}});
 #ifdef _WIN32
-        if (state.child) WaitForSingleObject(state.child, 75);
+    state.terminate(graceful ? 275ms : 0ms);
 #else
-        std::this_thread::sleep_for(25ms);
+    state.terminate(graceful ? 125ms : 0ms);
+#endif
+    state.fail();
+    if (state.mode == Mode::preferences) {
+#ifdef _WIN32
+        // A child stuck in filesystem I/O may still hold its pipe ends during process termination.
+        const auto interrupt = [](std::thread& thread) {
+            if (!thread.joinable()) return;
+            const auto handle = thread.native_handle();
+            while (WaitForSingleObject(handle, 0) == WAIT_TIMEOUT) {
+                CancelSynchronousIo(handle);
+                WaitForSingleObject(handle, 1);
+            }
+        };
+        interrupt(state.writer);
+        interrupt(state.reader);
+#else
+        if (state.wake[1] != no_pipe) {
+            const char signal = 1;
+            ssize_t written;
+            do { written = write(state.wake[1], &signal, 1); } while (written < 0 && errno == EINTR);
+        }
 #endif
     }
-    state.fail();
-    state.terminate();
     if (state.writer.joinable()) state.writer.join();
     if (state.reader.joinable()) state.reader.join();
+#ifndef _WIN32
+    for (auto& pipe : state.wake) close_pipe(pipe);
+#endif
     close_pipe(state.to_engine);
     close_pipe(state.from_engine);
+    if (!state.scratch.empty()) {
+        std::error_code error;
+        fs::remove_all(state.scratch, error);
+        state.scratch.clear();
+    }
     std::lock_guard lock(state.mutex);
     state.outbound.clear();
     state.inbound.clear();

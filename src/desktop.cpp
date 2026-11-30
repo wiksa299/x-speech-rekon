@@ -23,7 +23,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
 extern char** environ;
+#endif
 #endif
 
 namespace xsl {
@@ -33,7 +37,8 @@ constexpr std::size_t max_paste_bytes = 128 * 1024;
 }
 
 #ifdef _WIN32
-FileSelection browse_path(bool folder, const std::atomic<bool>&) {
+FileSelection browse_path(bool folder, const std::atomic<bool>& stopping) {
+    if (stopping) return {};
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return {{}, true};
     struct Uninitialize { ~Uninitialize() { CoUninitialize(); } } uninitialize;
     IFileDialog* raw = nullptr;
@@ -46,7 +51,23 @@ FileSelection browse_path(bool folder, const std::atomic<bool>&) {
     if (FAILED(dialog->SetOptions(options))) return {{}, true};
     const COMDLG_FILTERSPEC filter{L"WAV", L"*.wav"};
     if (!folder && FAILED(dialog->SetFileTypes(1, &filter))) return {{}, true};
+    // The shell dialog pumps messages in this STA. Close it on that same thread.
+    struct DialogCancellation {
+        const std::atomic<bool>& stop;
+        IFileDialog* dialog;
+    } cancellation{stopping, dialog.get()};
+    const auto window = CreateWindowExW(0, L"Static", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                        nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) return {{}, true};
+    struct DestroyWindowOnExit { HWND window; ~DestroyWindowOnExit() { DestroyWindow(window); } } cleanup{window};
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&cancellation));
+    const auto timer = SetTimer(window, 1, 100, +[](HWND owner, UINT, UINT_PTR, DWORD) {
+        const auto* state = reinterpret_cast<const DialogCancellation*>(GetWindowLongPtrW(owner, GWLP_USERDATA));
+        if (state && state->stop) state->dialog->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+    });
+    if (!timer) return {{}, true};
     const auto shown = dialog->Show(nullptr);
+    KillTimer(window, timer);
     if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {};
     if (FAILED(shown)) return {{}, true};
     IShellItem* selected = nullptr;
@@ -126,7 +147,12 @@ int run_tool(std::vector<const char*> args, FILE* input, FILE* output,
         std::vector<char*> argv;
         for (auto* arg : args) argv.push_back(const_cast<char*>(arg));
         argv.push_back(nullptr);
-        launched = posix_spawnp(&child, argv.front(), &actions, nullptr, argv.data(), environ);
+#ifdef __APPLE__
+        auto* environment = *_NSGetEnviron();
+#else
+        auto* environment = environ;
+#endif
+        launched = posix_spawnp(&child, argv.front(), &actions, nullptr, argv.data(), environment);
     }
     posix_spawn_file_actions_destroy(&actions);
     if (launched) return launched == ENOENT ? command_unavailable : command_failed;
@@ -158,9 +184,17 @@ using TemporaryFile = std::unique_ptr<FILE, CloseFile>;
 }
 
 FileSelection browse_path(bool folder, const std::atomic<bool>& stopping) {
+#ifndef __APPLE__
     if (folder || (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))) return {{}, true};
+#endif
     TemporaryFile output(std::tmpfile());
     if (!output) return {{}, true};
+#ifdef __APPLE__
+    const char* selection = folder ? "return POSIX path of (choose folder)" : "return POSIX path of (choose file)";
+    const int result = run_tool({"/usr/bin/osascript", "-e", "try", "-e", selection,
+        "-e", "on error number -128", "-e", "return \"\"", "-e", "end try"},
+        nullptr, output.get(), &stopping);
+#else
     int result = run_tool({"zenity", "--file-selection", "--file-filter=WAV | *.wav *.WAV"},
                           nullptr, output.get(), &stopping);
     if (result == command_unavailable) {
@@ -168,6 +202,7 @@ FileSelection browse_path(bool folder, const std::atomic<bool>& stopping) {
                           nullptr, output.get(), &stopping);
     }
     if (result == 1) return {};
+#endif
     if (result != 0 || std::fseek(output.get(), 0, SEEK_SET) != 0) return {{}, true};
     std::array<char, 16384> bytes{};
     const auto count = std::fread(bytes.data(), 1, bytes.size(), output.get());
@@ -184,8 +219,12 @@ bool copy_clipboard_text(const std::string& text) {
         return std::fseek(input.get(), 0, SEEK_SET) == 0 &&
                run_tool(std::move(command), input.get(), nullptr, nullptr, std::chrono::seconds(3)) == 0;
     };
+#ifdef __APPLE__
+    return copy({"/usr/bin/env", "LC_ALL=en_US.UTF-8", "/usr/bin/pbcopy"});
+#else
     return (std::getenv("WAYLAND_DISPLAY") && copy({"wl-copy", "--type", "text/plain;charset=utf-8"})) ||
            (std::getenv("DISPLAY") && copy({"xclip", "-selection", "clipboard", "-in", "-silent"}));
+#endif
 }
 
 std::optional<std::string> paste_clipboard_text() {
@@ -206,12 +245,16 @@ std::optional<std::string> paste_clipboard_text() {
         if (text.find('\0') != std::string::npos) return std::nullopt;
         return text;
     };
+#ifdef __APPLE__
+    return paste({"/usr/bin/env", "LC_ALL=en_US.UTF-8", "/usr/bin/pbpaste", "-Prefer", "txt"});
+#else
     if (std::getenv("WAYLAND_DISPLAY")) {
         auto text = paste({"wl-paste", "--no-newline", "--type", "text"});
         if (text) return text;
     }
     if (std::getenv("DISPLAY")) return paste({"xclip", "-selection", "clipboard", "-out", "-target", "UTF8_STRING"});
     return std::nullopt;
+#endif
 }
 #endif
 

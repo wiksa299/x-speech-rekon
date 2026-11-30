@@ -15,7 +15,7 @@ public:
     FluidWeights& operator=(const FluidWeights&) = delete;
 
     bool prepare(const std::string& id, const fs::path& original, std::string_view digest,
-                 const std::atomic<bool>& stop);
+                 const std::atomic<bool>& stop, const fs::path& scratch);
     const fs::path& path() const { return path_; }
     void reset();
 

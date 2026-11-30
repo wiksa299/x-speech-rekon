@@ -400,7 +400,11 @@ void Window::key_cb(XPLMWindowID, char character, XPLMKeyFlags flags, char key, 
         return;
     }
     const bool down = !(flags & xplm_UpFlag);
+#ifdef __APPLE__
+    io.AddKeyEvent(ImGuiMod_Super, (flags & xplm_ControlFlag) != 0);
+#else
     io.AddKeyEvent(ImGuiMod_Ctrl, (flags & xplm_ControlFlag) != 0);
+#endif
     io.AddKeyEvent(ImGuiMod_Shift, (flags & xplm_ShiftFlag) != 0);
     if (down && key == 'V' && (flags & xplm_ControlFlag) && !(flags & (xplm_OptionAltFlag | xplm_ShiftFlag))) {
         self.start_paste();

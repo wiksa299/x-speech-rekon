@@ -1,4 +1,4 @@
-name: Windows x86-64
+name: Windows and Linux x86-64
 
 on:
   workflow_dispatch:
@@ -18,21 +18,32 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev libvulkan-dev glslc spirv-headers zip unzip
       - name: Configure and test
         run: |
-          cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DXSL_VULKAN=ON -DGGML_CPU_ALL_VARIANTS=ON
           cmake --build build/linux --parallel 2
           ctest --test-dir build/linux --output-on-failure
-
+      - name: Package Linux CPU and Vulkan
+        run: bash cmake/package-linux.sh build/linux
+      - name: Upload Linux installable archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: X-Speech-Listen-Linux-x86-64
+          path: |
+            dist/X-Speech-Listen-Linux-x86-64.zip
+            dist/X-Speech-Listen-Linux-x86-64.zip.sha256
+          if-no-files-found: error
   windows:
     runs-on: windows-2022
-    timeout-minutes: 70
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Vulkan SDK

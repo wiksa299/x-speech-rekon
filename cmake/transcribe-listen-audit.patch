@@ -1,0 +1,140 @@
+--- a/include/transcribe/listen.h
++++ b/include/transcribe/listen.h
+@@ -23,6 +23,12 @@
+ /* Estimate GPU memory allocated by this process on the given device. */
+ TRANSCRIBE_API bool transcribe_listen_gpu_memory(transcribe_device_t device, uint64_t * bytes, bool * shared);
+ 
++/* Bytes in the loaded model's weight buffers associated with its GPU. */
++TRANSCRIBE_API uint64_t transcribe_listen_gpu_weight_bytes(const struct transcribe_model * model);
++
++/* Whether any terms from the last one-shot request were used by the decoder. */
++TRANSCRIBE_API bool transcribe_listen_vocabulary_applied(const struct transcribe_session * session);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/src/arch/moonshine_streaming/model.cpp
++++ b/src/arch/moonshine_streaming/model.cpp
+@@ -294,6 +294,7 @@
+         gguf_free(gguf_data);
+         return st;
+     }
++    m->listen_gpu_weight_bytes = m->weight_storage.gpu_bytes(m->primary_backend);
+     gguf_free(gguf_data);
+ 
+     m->t_load_us = ggml_time_us() - t_load_start;
+@@ -1059,6 +1060,7 @@
+ 
+     const auto           boost       = build_vocabulary_boost(*cm, params);
+     const bool           use_boost   = !boost.empty();
++    cc->listen_vocabulary_applied = use_boost;
+     int                  boost_state = transcribe::PhraseBoost::root;
+     std::vector<float>   logits_host;
+     std::vector<int32_t> generated_ids;
+--- a/src/arch/parakeet/model.cpp
++++ b/src/arch/parakeet/model.cpp
+@@ -545,6 +545,7 @@
+         gguf_free(gguf_data);
+         return st;
+     }
++    m->listen_gpu_weight_bytes = m->weight_storage.gpu_bytes(m->primary_backend);
+ 
+     // Multitalker bundle: claim the embedded Sortformer diarizer. The
+     // bundle GGUF (scripts/compose-multitalker-bundle.py) carries the
+@@ -869,7 +870,8 @@
+         pc->boost_weight = weight;
+         pc->boost_terms  = std::move(terms);
+     }
+-    return pc->boost.empty() ? nullptr : &pc->boost;
++    pc->listen_vocabulary_applied = !pc->boost.empty();
++    return pc->listen_vocabulary_applied ? &pc->boost : nullptr;
+ }
+ 
+ // Host-side TDT/RNNT/CTC decode + public result-hierarchy build for one
+--- a/src/transcribe-asr.cpp
++++ b/src/transcribe-asr.cpp
+@@ -1480,6 +1480,7 @@
+         return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
+     }
+ 
++    session->listen_vocabulary_applied = false;
+     return session->model->arch->run(session, pcm, n_samples, params);
+ }
+ 
+@@ -1886,6 +1887,10 @@
+     return session->full_text.c_str();
+ }
+ 
++extern "C" bool transcribe_listen_vocabulary_applied(const struct transcribe_session * session) {
++    return session && session->has_result && session->listen_vocabulary_applied;
++}
++
+ extern "C" int transcribe_n_hypotheses(const struct transcribe_session * session) {
+     return session && session->has_result ? 1 + static_cast<int>(session->alternative_texts.size()) : 0;
+ }
+--- a/src/transcribe-load-common.cpp
++++ b/src/transcribe-load-common.cpp
+@@ -695,6 +695,19 @@
+     return TRANSCRIBE_OK;
+ }
+ 
++uint64_t WeightStorage::gpu_bytes(ggml_backend_t backend) const noexcept {
++    const auto device = ggml_backend_get_device(backend);
++    if (!device) return 0;
++    const auto kind = ggml_backend_dev_type(device);
++    if (kind != GGML_BACKEND_DEVICE_TYPE_GPU && kind != GGML_BACKEND_DEVICE_TYPE_IGPU) return 0;
++    uint64_t bytes = 0;
++    for (const auto buffer : {mapped_buffer_, copy_buffer_}) {
++        if (buffer && ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer)) == device)
++            bytes += ggml_backend_buffer_get_size(buffer);
++    }
++    return bytes;
++}
++
+ transcribe_status load_weights(const std::string &                  path,
+                                const gguf_context *                 gguf_data,
+                                ggml_context *                       ctx_meta,
+--- a/src/transcribe-load-common.h
++++ b/src/transcribe-load-common.h
+@@ -114,6 +114,7 @@
+ 
+     // True when `t`'s data lives in the file mapping.
+     bool is_mapped(const ggml_tensor * t) const noexcept;
++    uint64_t gpu_bytes(ggml_backend_t backend) const noexcept;
+ 
+   private:
+     friend transcribe_status allocate_weights(const std::string &                  path,
+--- a/src/transcribe-model.h
++++ b/src/transcribe-model.h
+@@ -70,6 +70,7 @@
+     // live memory — without exposing the per-family BackendPlan. nullptr
+     // until a family binds it.
+     ggml_backend_t primary_backend = nullptr;
++    uint64_t listen_gpu_weight_bytes = 0;
+ 
+     // Public capabilities. Per-family load() fills this in directly,
+     // calling set_languages() for the languages chain. Immutable after
+--- a/src/transcribe-session.h
++++ b/src/transcribe-session.h
+@@ -258,6 +258,8 @@
+     uint64_t                stream_raw_tentative_start_bytes = 0;
+     std::deque<std::string> stream_raw_history;
+ 
++    bool listen_vocabulary_applied = false;
++
+     void clear_result();
+ 
+     transcribe_session() = default;
+--- a/src/transcribe.cpp
++++ b/src/transcribe.cpp
+@@ -1259,6 +1259,10 @@
+     return api_guard_status("transcribe_device_get_info", [&] { return transcribe_device_get_info_impl(device, out); });
+ }
+ 
++extern "C" uint64_t transcribe_listen_gpu_weight_bytes(const struct transcribe_model * model) {
++    return model ? model->listen_gpu_weight_bytes : 0;
++}
++
+ extern "C" bool transcribe_listen_gpu_memory(transcribe_device_t device, uint64_t * bytes, bool * shared) {
+     return api_guard_value("transcribe_listen_gpu_memory", false, [&] {
+         const auto dev = device_from_handle(device);

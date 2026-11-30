@@ -1,6 +1,8 @@
 #include "core.hpp"
+#include "preferences_writer.hpp"
 #include "window.hpp"
 #include "localization.hpp"
+#include "engine_supervisor.hpp"
 
 #include <XPLMDataAccess.h>
 #include <XPLMDisplay.h>
@@ -10,10 +12,14 @@
 #include <XPLMProcessing.h>
 #include <XPLMUtilities.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -51,6 +57,8 @@ struct RegisteredDataRef {
 };
 std::map<std::string, RegisteredDataRef> datarefs;
 std::string delivered_text, delivered_language;
+uint64_t cancelled_session = 0;
+unsigned rescheduled = 0, service_stopped = 0;
 uint64_t captured_session = 0, delivered_session = 0;
 int current = 0, drawn = 0;
 int vertices = 0, mouse_x = 0, mouse_y = 0;
@@ -176,6 +184,8 @@ void XPLMSendMessageToPlugin(XPLMPluginID id, int message, void* parameter) {
     if (id == 2 && sender == 1 && message == XSL_MESSAGE_EVENT) {
         const auto& event = *static_cast<const XslEvent*>(parameter);
         if (event.kind == XSL_CAPTURE_STARTED) captured_session = event.session;
+        if (event.kind == XSL_SERVICE_STOPPED) ++service_stopped;
+        if (event.kind == XSL_RESULT && event.status == XSL_CANCELLED) cancelled_session = event.session;
         if (event.kind == XSL_RESULT && event.status == XSL_OK) {
             delivered_session = event.session;
             delivered_text = event.text;
@@ -231,6 +241,11 @@ void XPLMDestroyMenu(XPLMMenuID) {}
 void XPLMRegisterFlightLoopCallback(XPLMFlightLoop_f callback, float, void* owner) {
     plugins[current].flight = callback;
     plugins[current].flight_data = owner;
+}
+void XPLMSetFlightLoopCallbackInterval(XPLMFlightLoop_f callback, float interval, int relative, void* owner) {
+    require(callback == plugins[1].flight && owner == plugins[1].flight_data &&
+            interval == -1.f && relative == 1, "fast capture schedules the next flight cycle");
+    ++rescheduled;
 }
 void XPLMUnregisterFlightLoopCallback(XPLMFlightLoop_f, void*) { plugins[current].flight = nullptr; }
 XPLMCommandRef XPLMCreateCommand(const char*, const char*) { return reinterpret_cast<XPLMCommandRef>(&plugins[current]); }
@@ -293,6 +308,8 @@ void XPLMDrawCalls(const XPLMMesh_t* mesh, int count, const XPLMDrawCall_t* comm
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--write-preferences")
+            return run_preferences_writer(std::cin, std::cout);
         if (fs::path(argv[0]).filename() == "xsl-engine") return locale_test_engine();
         if (argc == 2 && std::string_view(argv[1]) == "--resize-grips") {
             Window floating([] {}, 365, 400, {}, xplm_WindowDecorationSelfDecorated);
@@ -322,7 +339,6 @@ int main(int argc, char** argv) {
             std::cout << "Activity resize grips and section headings passed\n";
             return 0;
         }
-        require(argc == 5, "provider diagnostic engine catalog");
         const auto root = fs::temp_directory_path() / ("xsl-native-" + std::to_string(
             Clock::now().time_since_epoch().count()));
         struct Fixture {
@@ -330,12 +346,280 @@ int main(int argc, char** argv) {
             ~Fixture() { std::error_code ec; fs::remove_all(root, ec); }
         } fixture{root};
         fs::create_directories(root / "bin");
-        const bool locale_test = std::string_view(argv[3]) == "--locale-ptt";
-        fs::create_symlink(fs::absolute(locale_test ? argv[0] : argv[3]), root / "bin/xsl-engine");
+        if (argc == 4 && std::string_view(argv[1]) == "--audio-isolation") {
+            const auto fifo = root / "blocked.gguf";
+            require(mkfifo(fifo.c_str(), 0600) == 0, "create blocked model fixture");
+            Process helper(argv[2]);
+            require(helper.start(), "start actual helper");
+            std::deque<EngineFrame> frames;
+            const auto next = [&] {
+                const auto limit = Clock::now() + 3s;
+                do {
+                    auto update = helper.drain();
+                    require(!update.failed, "helper must remain connected");
+                    for (auto& frame : update.frames) frames.push_back(std::move(frame));
+                    if (!frames.empty()) {
+                        auto message = std::move(frames.front().message);
+                        frames.pop_front();
+                        return message;
+                    }
+                    std::this_thread::sleep_for(1ms);
+                } while (Clock::now() < limit);
+                throw std::runtime_error("timed out waiting for helper event");
+            };
+            require(next().at("type") == "hello", "helper hello");
+            require(helper.send({{"type", "configure"}, {"generation", 1}, {"model", moonshine_small_id},
+                        {"path", fifo.string()}, {"sha256", std::string(64, 'a')}, {"preload", true}}), "block model load");
+            require(next().at("state") == XSL_MODEL_LOADING, "inference worker is loading");
+            require(helper.send({{"type", "microphones"}}) && next().at("type") == "microphones",
+                    "enumeration completes before model unblocks");
+            require(helper.send({{"type", "begin"}, {"session", 99}, {"generation", 2}, {"injection", argv[3]}}),
+                    "attempt mismatched PTT before configuration completes");
+            const auto stale = next();
+            require(stale.at("type") == "result" && stale.at("session") == 99 &&
+                    stale.at("status") == XSL_MODEL_UNAVAILABLE, "invalid generation cannot start capture");
+            require(helper.send({{"type", "begin"}, {"session", 1}, {"microphone_test", true}, {"injection", argv[3]}}),
+                    "start guided test while inference blocked");
+            auto result = next();
+            if (result.at("type") == "capture") result = next();
+            require(result.at("type") == "result" && result.at("status") == XSL_OK &&
+                    result.at("microphone_test") == true, "guided audio completes before model unblocks");
+            require(helper.send({{"type", "identify"}, {"ticket", 1}, {"path", fifo.string()},
+                                 {"catalog", Json::array()}}) &&
+                    helper.send({{"type", "memory"}, {"ticket", 2}}) && next().at("type") == "memory",
+                    "file operation queued while the blocked helper remains responsive");
+            const auto started = Clock::now();
+            helper.stop();
+            require(Clock::now() - started < 2s, "forced stop of blocked loader is bounded");
+            std::cout << "Audio enumeration and guided test are independent of the blocked model loader\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--supervision") {
+            const auto helper = root / "bin/xsl-engine";
+            fs::create_symlink(fs::absolute(argv[0]), helper);
+            EngineSupervisor engine(helper);
+            const auto until = [&](auto predicate) {
+                const auto limit = Clock::now() + 3s;
+                while (Clock::now() < limit) {
+                    if (predicate()) return;
+                    std::this_thread::sleep_for(1ms);
+                }
+                throw std::runtime_error("supervisor transition timed out");
+            };
+            require(setenv("XSL_TEST_SUPERVISION", "silent", 1) == 0 && engine.restart(Clock::now(), false), "silent helper");
+            until([&] { return !engine.transitioning(); });
+            require(engine.drain(Clock::now() + 6s).fault == EngineSupervisor::Fault::hello_timeout,
+                    "supervisor owns hello timeout");
+            require(setenv("XSL_TEST_SUPERVISION", "bad-hello", 1) == 0 && engine.restart(Clock::now(), false), "bad hello");
+            until([&] { return engine.drain(Clock::now()).fault == EngineSupervisor::Fault::protocol; });
+            require(setenv("XSL_TEST_SUPERVISION", "valid", 1) == 0 && engine.restart(Clock::now(), false), "valid hello");
+            until([&] { return engine.drain(Clock::now()).hello.has_value(); });
+            require(engine.send({{"type", "fixture_result_then_exit"}}), "ask for terminal event and EOF");
+            unsigned results = 0;
+            until([&] {
+                auto update = engine.drain(Clock::now());
+                for (const auto& frame : update.frames) if (frame.message.at("type") == "result") ++results;
+                return update.fault == EngineSupervisor::Fault::disconnected;
+            });
+            require(results == 1, "final result is drained before disconnect");
+            require(engine.restart(Clock::now(), false), "start replacement instance");
+            until([&] {
+                auto update = engine.drain(Clock::now());
+                require(update.frames.empty(), "old instance events must not enter the new connection");
+                return update.hello.has_value();
+            });
+            engine.close();
+
+            const auto pressure = [&](const char* command) {
+                Process peer(helper);
+                require(peer.start() && peer.send({{"type", command}}), "start message pressure fixture");
+                until([&] { return peer.failed(); }); // The fixture closes its pipe after writing the result.
+                auto inbox = peer.drain();
+                require(!inbox.invalid_protocol, "valid telemetry pressure is not a protocol failure");
+                return inbox.frames;
+            };
+            const auto mixed = pressure("fixture_telemetry_pressure");
+            std::vector<std::string> reliable;
+            unsigned levels = 0, progress = 0;
+            for (const auto& frame : mixed) {
+                const auto& message = frame.message;
+                if (message.at("type") == "level") {
+                    if (message.at("session") == 1) {
+                        ++levels;
+                        require(message.at("level") == 200, "keep the latest level for the active session");
+                    }
+                } else if (message.at("type") == "download_progress") {
+                    if (message.at("ticket") == 1) {
+                        ++progress;
+                        require(message.at("bytes") == 200, "keep the latest progress for the download");
+                    }
+                } else {
+                    reliable.push_back(message.at("type"));
+                }
+            }
+            require(levels == 1 && progress == 1 && mixed.size() <= 37, "telemetry is coalesced and bounded");
+            require(reliable == std::vector<std::string>{"hello", "state", "capture", "result", "download"},
+                    "messages that change state or complete a request keep their arrival order");
+            const auto full = pressure("fixture_control_pressure");
+            require(full.size() == 128 && full.back().message.at("type") == "result", "reliable traffic can replace telemetry");
+            for (size_t i = 1; i + 1 < full.size(); ++i)
+                require(full[i].message.at("ticket") == i, "all queued replies survive in their original order");
+
+            EngineSupervisor retrying(helper);
+            require(setenv("XSL_TEST_SUPERVISION", "bad-hello", 1) == 0, "repeated handshake error fixture");
+            auto now = Clock::now();
+            const auto protocol_failed = [&] {
+                return retrying.drain(Clock::now()).fault == EngineSupervisor::Fault::protocol;
+            };
+            for (const auto delay : {500ms, 1000ms, 2000ms, 4000ms, 8000ms, 8000ms}) {
+                require(retrying.restart(now, true), "automatic restart allowed when cooldown expires");
+                until(protocol_failed);
+                require(!retrying.restart(now + delay - 1ms, true), "automatic retry respects backoff");
+                now += delay;
+            }
+            const auto manual = now - 7999ms;
+            require(setenv("XSL_TEST_SUPERVISION", "valid", 1) == 0 && retrying.restart(manual, false),
+                    "manual restart bypasses a pending cooldown");
+            until([&] { return retrying.drain(Clock::now()).hello.has_value(); });
+            require(!retrying.restart(manual + 7999ms, true), "handshake alone does not reset backoff");
+            retrying.observe_service(true, manual);
+            retrying.observe_service(true, manual + 10s);
+            require(retrying.send({{"type", "fixture_result_then_exit"}}), "simulate helper exit after stable service");
+            until([&] { return retrying.drain(Clock::now()).fault == EngineSupervisor::Fault::disconnected; });
+            require(setenv("XSL_TEST_SUPERVISION", "bad-hello", 1) == 0 && retrying.restart(manual + 10s, true),
+                    "stable service restores the short retry interval");
+            until(protocol_failed);
+            require(!retrying.restart(manual + 10999ms, true) && retrying.restart(manual + 11s, true),
+                    "retry interval starts growing from the initial delay after recovery");
+            retrying.close();
+            std::cout << "Supervisor handshake, EOF ordering, telemetry pressure and backoff passed\n";
+            return 0;
+        }
+        require(argc == 5, "provider diagnostic engine catalog");
+        const bool audit_test = std::string_view(argv[3]) == "--audit-ptt";
+        const bool locale_test = audit_test || std::string_view(argv[3]) == "--locale-ptt";
+        const bool recovery_test = std::string_view(argv[3]) == "--model-recovery";
+        fs::create_symlink(fs::absolute(locale_test || recovery_test ? argv[0] : argv[3]), root / "bin/xsl-engine");
         fs::copy(fs::path(argv[4]).parent_path() / "locales", root / "locales", fs::copy_options::recursive);
         fs::copy_file(argv[4], root / "catalog.json");
         fs::copy_file(fs::path(argv[4]).parent_path() / "NotoSans-Regular.ttf", root / "NotoSans-Regular.ttf");
         prefs = (root / "X-Plane.prf").u8string();
+        if (recovery_test) {
+            for (const std::string mode : {"moved", "fallback", "restart"}) {
+                const auto trace = root / (mode + ".txt");
+                const auto previous = (root / "missing.gguf").u8string();
+                const bool fallback = mode == "fallback";
+                require(setenv("XSL_TEST_MODEL_RECOVERY", mode.c_str(), 1) == 0 &&
+                        setenv("XSL_TEST_MODEL_TRACE", trace.c_str(), 1) == 0, "model recovery fixture");
+                std::ofstream(root / "x-speech-listen.json") << Json{
+                    {"interface_language", "en"}, {"load", 1},
+                    {"id", fallback ? parakeet_v3_id : parakeet_v2_id}, {"quant", "Q8_0"}, {"path", previous},
+                    {"last_good", {{"id", parakeet_v2_id}, {"quant", "Q8_0"}, {"revision", "fixture"},
+                                   {"sha256", std::string(64, 'a')}, {"path", previous}}}};
+                load(1, argv[1], root / "64/lin.xpl");
+                auto wait_for_state = [&](uint32_t state) {
+                    const auto limit = Clock::now() + 3s;
+                    do {
+                        pump(1);
+                        if (read_dataref(XSL_DATAREF_MODEL_STATE) == int(state)) return;
+                        std::this_thread::sleep_for(5ms);
+                    } while (Clock::now() < limit);
+                    std::ifstream log(trace);
+                    std::cerr << mode << " expected state " << state << ", observed "
+                              << read_dataref(XSL_DATAREF_MODEL_STATE) << '\n' << log.rdbuf();
+                    require(false, "expected model state in recovery test");
+                };
+                if (mode == "restart") {
+                    // A configure request immediately displays Loading. Wait for the actual helper
+                    // to receive the selection as well before interacting with its settings.
+                    wait_for_state(XSL_MODEL_LOADING);
+                    for (int i = 0; i < 3; ++i) {
+                        std::this_thread::sleep_for(10ms);
+                        pump(1);
+                    }
+                    require(!read_dataref(XSL_DATAREF_SERVICE_READY), "preloading service is unavailable");
+                    draw(1);
+                    draw(1);
+                    click(280, 111); // Restart remains enabled while preloading.
+                }
+                wait_for_state(XSL_MODEL_READY);
+                require(read_dataref(XSL_DATAREF_SERVICE_READY), "valid model makes service available");
+                std::ifstream log(trace);
+                const std::string attempts{std::istreambuf_iterator<char>(log), std::istreambuf_iterator<char>()};
+                const std::string expected = fallback ? "start\nload-fails.gguf\nmissing.gguf\nmoved.gguf\n" :
+                    mode == "restart" ? "start\nmoved.gguf\nstart\n" : "start\nmoved.gguf\n";
+                if (attempts != expected) std::cerr << mode << " expected:\n" << expected << "observed:\n" << attempts;
+                require(attempts == expected, "startup tries candidates in order and never restores an invalid path");
+                AsPlugin as(1);
+                plugins[1].disable();
+                plugins[1].enabled = false;
+                plugins[1].stop();
+                dlclose(plugins[1].library);
+                plugins[1] = {};
+            }
+            const auto trace = root / "preferences.txt";
+            const auto saved_file = root / "x-speech-listen.json";
+            const auto custom_folder = root / "Modèles personnels";
+            const auto original = (custom_folder / "moved.gguf").u8string();
+            const auto replacement = (custom_folder / "replacement.gguf").u8string();
+            require(setenv("XSL_TEST_MODEL_RECOVERY", "preferences", 1) == 0 &&
+                    setenv("XSL_TEST_MODEL_TRACE", trace.c_str(), 1) == 0, "preferences fixture");
+            std::ofstream(saved_file) << Json{{"interface_language", "en"}, {"folder", custom_folder.u8string()},
+                {"load", 1}, {"id", parakeet_v2_id}, {"quant", "Q8_0"}, {"path", original}};
+            const auto read_trace = [&] {
+                std::ifstream file(trace);
+                return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+            };
+            const auto wait = [&](auto check, const char* message) {
+                const auto deadline = Clock::now() + 3s;
+                do {
+                    pump(1);
+                    if (check()) return;
+                    std::this_thread::sleep_for(5ms);
+                } while (Clock::now() < deadline);
+                require(false, message);
+            };
+            const auto stop_provider = [] {
+                AsPlugin as(1);
+                plugins[1].disable();
+                plugins[1].enabled = false;
+                plugins[1].stop();
+                dlclose(plugins[1].library);
+                plugins[1] = {};
+            };
+            load(1, argv[1], root / "64/lin.xpl");
+            load(2, argv[2], root / "diagnostic/64/lin.xpl");
+            wait([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "original model ready");
+            draw(1);
+            draw(1);
+            click(80, 512); // Use this model.
+            wait([&] { return read_trace().find("\nreplacement.gguf\n") != std::string::npos; }, "replacement identification requested");
+            require(provider_request(XSL_SUBSCRIBE).status == XSL_OK, "subscribe to recognition");
+            const auto take = provider_request();
+            require(take.status == XSL_OK, "PTT can start while the new model is being identified");
+            wait([&] {
+                const auto saved = Json::parse(std::ifstream(saved_file), nullptr, false);
+                return saved.is_object() && saved.value("path", "") == replacement;
+            }, "latest confirmed model saved while PTT is active");
+            require(read_dataref(XSL_DATAREF_PTT_BUSY) && read_trace().find("configure replacement.gguf") == std::string::npos,
+                    "preference can be saved while the current take keeps the old model");
+            stop_provider();
+            const auto saved = Json::parse(std::ifstream(saved_file));
+            require(saved.at("path") == replacement && saved.at("folder") == custom_folder.u8string() &&
+                    saved.at("last_good").at("path") == original, "shutdown preserves selected model, folder and recovery reference");
+            load(1, argv[1], root / "64/lin.xpl");
+            wait([&] { return read_trace().find("configure replacement.gguf") != std::string::npos &&
+                              read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "new selection restored after shutdown");
+            stop_provider();
+            {
+                AsPlugin as(2);
+                plugins[2].disable();
+                plugins[2].stop();
+                dlclose(plugins[2].library);
+            }
+            std::cout << "Model recovery and saving a confirmed model during PTT passed\n";
+            return 0;
+        }
         if (locale_test) {
             auto dir = root / "locales";
             Json registry = Json::parse(std::ifstream(dir / "catalog.json"));
@@ -369,6 +653,13 @@ int main(int argc, char** argv) {
                     "embedded English and stable widget identity");
             std::ofstream(dir / "it.json") << R"({"settings":"Impostazioni","show_diagnostic":"Apri diagnostica"})";
 
+            const auto audit_trace = root / "scratch.txt";
+            if (audit_test) {
+                std::ofstream(root / "x-speech-listen.json") <<
+                    R"({"microphone":42,"beam_width":3,"sidetone":true,"idle_minutes":19})";
+                require(setenv("XSL_TEST_SCRATCH_TRACE", audit_trace.c_str(), 1) == 0 &&
+                        setenv("XSL_TEST_EXIT_AFTER_RESULT", "1", 1) == 0, "transport fixture settings");
+            }
             load(1, argv[1], root / "64/lin.xpl");
             load(2, argv[2], root / "diagnostic/64/lin.xpl");
             auto until = [&](auto condition, const char* message) {
@@ -382,6 +673,71 @@ int main(int argc, char** argv) {
                 require(false, message);
             };
             until([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "fixture model ready");
+            if (audit_test) {
+                std::string first_scratch;
+                std::ifstream scratch_file(audit_trace);
+                std::getline(scratch_file, first_scratch);
+                require(!first_scratch.empty() && fs::exists(fs::u8path(first_scratch) / "owned-weights"),
+                        "engine can use its parent-owned scratch directory");
+                const auto old = provider_request();
+                require(old.status == XSL_OK && rescheduled == 1, "accepted PTT wakes the next flight cycle");
+                require(provider_request().status == XSL_BUSY && rescheduled == 1, "busy PTT leaves schedule alone");
+                require(provider_request(XSL_PTT_CANCEL, old.session).status == XSL_OK &&
+                        provider_request(XSL_UNSUBSCRIBE).status == XSL_OK &&
+                        provider_request(XSL_SUBSCRIBE).status == XSL_OK, "replace a subscription with a cancellation queued");
+                until([] { return read_dataref(XSL_DATAREF_SERVICE_READY); }, "cancel drained");
+                require(cancelled_session == 0, "queued cancellation stayed with the old subscription");
+                const auto live = provider_request();
+                require(live.status == XSL_OK, "replacement subscription starts PTT");
+                until([&] { return captured_session == live.session; }, "replacement capture");
+                require(provider_request(XSL_PTT_END, live.session).status == XSL_OK, "replacement release");
+                std::this_thread::sleep_for(150ms);
+                require(provider_request(XSL_GET_STATUS).service_status != XSL_OK,
+                        "a status request that drains the helper failure sees the service offline");
+                until([&] { return delivered_session == live.session; }, "flushed result delivered before engine EOF");
+                require(!read_dataref(XSL_DATAREF_SERVICE_READY), "service is unavailable as soon as the failed helper is drained");
+                until([&] { return !fs::exists(fs::u8path(first_scratch)); }, "scratch removed after forced restart");
+                until([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "fixture model restored");
+                std::string second_scratch;
+                std::ifstream next_scratch_file(audit_trace);
+                std::getline(next_scratch_file, second_scratch);
+                require(second_scratch != first_scratch && fs::exists(fs::u8path(second_scratch) / "owned-weights"),
+                        "restart supplies a new scratch directory");
+                const auto after_restart = provider_request();
+                require(after_restart.status == XSL_OK, "subscription remains active after restart");
+                until([&] { return captured_session == after_restart.session; }, "capture after restart");
+                require(provider_request(XSL_PTT_END, after_restart.session).status == XSL_OK, "release after restart");
+                std::this_thread::sleep_for(150ms);
+                until([&] { return delivered_session == after_restart.session; }, "result after forced restart");
+                until([&] { return !fs::exists(fs::u8path(second_scratch)); }, "scratch removed after second forced restart");
+                until([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "fixture ready before disable");
+                const auto during_disable = provider_request();
+                require(during_disable.status == XSL_OK, "PTT active when provider disables");
+                until([&] { return captured_session == during_disable.session; }, "capture before disable");
+                std::string last_scratch;
+                std::ifstream current_scratch_file(audit_trace);
+                std::getline(current_scratch_file, last_scratch);
+                require(!last_scratch.empty() && fs::exists(fs::u8path(last_scratch)), "active helper owns scratch");
+                const auto disable_start = Clock::now();
+                for (int id : {1, 2}) {
+                    AsPlugin as(id);
+                    plugins[id].disable();
+                    if (id == 1) {
+                        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - disable_start).count();
+                        require(service_stopped == 1 && cancelled_session != during_disable.session,
+                                "active PTT ends with one service-stopped event on disable");
+                        require(!fs::exists(fs::u8path(last_scratch)), "disable stops helper and cleans scratch before returning");
+                        std::cout << "Provider disable with active PTT and helper cleanup: " << elapsed << " ms\n";
+                    }
+                    plugins[id].enabled = false;
+                    plugins[id].stop();
+                    dlclose(plugins[id].library);
+                }
+                const auto saved = Json::parse(std::ifstream(root / "x-speech-listen.json"));
+                require(saved.at("beam_width") == 3 && saved.at("sidetone") == true && saved.at("idle_minutes") == 19,
+                        "a malformed microphone preference leaves other settings intact");
+                return 0;
+            }
             const auto session = provider_request();
             require(session.status == XSL_OK, "PTT accepted");
             until([&] { return captured_session == session.session; }, "capture started");
@@ -393,9 +749,9 @@ int main(int argc, char** argv) {
             settings_window.bottom = settings_window.top - 1800;
             draw(1);
             draw(1);
-            click(80, 1475);
+            click(80, 1543);
             draw(1);
-            click(100, 1586); // Français in the expanded interface-language selector.
+            click(100, 1654); // Français in the expanded interface-language selector.
             require(menu_labels[1] == "Réglages" && menu_labels[2] == "Afficher le diagnostic", "manual override reaches both plugins");
             language = xplm_Language_English;
             draw(1);
@@ -514,9 +870,9 @@ int main(int argc, char** argv) {
         require(provider_request().status == XSL_MODEL_UNAVAILABLE, "manual restart preserves subscription");
 
         provider_window.right = default_right;
-        provider_window.bottom = provider_window.top - 810;
+        provider_window.bottom = provider_window.top - 838;
         click(48, 28);
-        click(100, 715); // Models folder text field.
+        click(100, 743); // Models folder text field.
         draw(1);
         const auto window_id = reinterpret_cast<XPLMWindowID>(&provider_window);
         require(keyboard_window == window_id, "models folder field captures keyboard focus");
@@ -547,7 +903,7 @@ int main(int argc, char** argv) {
         draw_while_pasting();
         require(!keyboard_window, "switching tabs releases keyboard focus");
         click(48, 28);
-        click(100, 715); // Field has the same position while the draft differs.
+        click(100, 743); // Field has the same position while the draft differs.
         key(0, xplm_ControlFlag | xplm_DownFlag, 'A');
         draw(1);
         key(0, xplm_UpFlag, 'A');
@@ -565,7 +921,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(10ms);
         } while (Clock::now() < copy_field_deadline);
         require(copied_path == model_folder.u8string(), "folder clipboard preserves Unicode and ignores a paste after focus loss");
-        click(52, 778); // Apply is below the active path shown while editing.
+        click(52, 806); // Apply is below the active path shown while editing.
         draw(1);
         require(!keyboard_window, "applying models folder releases keyboard focus");
         const auto wait_for_folder = [&](const fs::path& expected) {
@@ -579,7 +935,7 @@ int main(int argc, char** argv) {
             require(false, "models folder preference saved");
         };
         wait_for_folder(model_folder);
-        click(201, 758); // Use default on Linux, where Browse is absent.
+        click(201, 786); // Use default on Linux, where Browse is absent.
         wait_for_folder(root / "models");
 
         click(180, 111); // Suspend.

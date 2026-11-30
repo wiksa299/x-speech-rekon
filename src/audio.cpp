@@ -17,6 +17,8 @@ public:
     AudioContext() {
 #ifdef _WIN32
         ma_backend backends[] = {ma_backend_wasapi};
+#elif defined(__APPLE__)
+        ma_backend backends[] = {ma_backend_coreaudio};
 #else
         ma_backend backends[] = {ma_backend_pulseaudio, ma_backend_alsa};
 #endif
@@ -72,6 +74,7 @@ struct CaptureState {
             auto last = interval_peak.load(std::memory_order_relaxed);
             while (last < peak && !interval_peak.compare_exchange_weak(last, peak, std::memory_order_relaxed)) {}
         }
+        if (!offset) target.first_audio_ns.store(monotonic_ns(), std::memory_order_relaxed);
         target.count.store(offset + available, std::memory_order_release);
     }
 
@@ -95,24 +98,34 @@ struct CaptureState {
     }
 };
 
+struct CaptureEndpoint {
+    std::atomic<CaptureState*> active{nullptr};
+    std::atomic<bool> invalidated{false};
+};
+
 void capture_callback(ma_device* device, void* output, const void* samples, ma_uint32 count) {
-    auto& state = *static_cast<CaptureState*>(device->pUserData);
+    auto& endpoint = *static_cast<CaptureEndpoint*>(device->pUserData);
+    auto* state = endpoint.active.load(std::memory_order_acquire);
     const auto* input = static_cast<const float*>(samples);
-    state.collect(input, count);
+    if (state) state->collect(input, count);
     if (!output) return;
     auto* playback = static_cast<float*>(output);
-    if (!input || state.released || state.cancelled) {
+    if (!state || !input || state->released || state->cancelled) {
         std::fill_n(playback, count, 0.0f);
         return;
     }
     for (ma_uint32 i = 0; i < count; ++i)
-        playback[i] = std::clamp(input[i], -1.0f, 1.0f) * state.monitor_gain;
+        playback[i] = std::clamp(input[i], -1.0f, 1.0f) * state->monitor_gain;
 }
 
 void notify_callback(const ma_device_notification* notification) {
-    if (notification->type == ma_device_notification_type_stopped) {
-        auto& state = *static_cast<CaptureState*>(notification->pDevice->pUserData);
-        if (!state.released && !state.cancelled) state.target.disconnected = true;
+    auto& endpoint = *static_cast<CaptureEndpoint*>(notification->pDevice->pUserData);
+    if (notification->type == ma_device_notification_type_rerouted) endpoint.invalidated = true;
+    if (notification->type != ma_device_notification_type_stopped) return;
+    auto* state = endpoint.active.load(std::memory_order_acquire);
+    if (state && !state->released && !state->cancelled) {
+        state->target.disconnected = true;
+        endpoint.invalidated = true;
     }
 }
 
@@ -227,11 +240,26 @@ Json microphone_measurement(const float* samples, size_t count) {
             {"capture_ms", count * 1000 / sample_rate}};
 }
 
-bool play_microphone_take(const std::vector<float>& samples, uint64_t session, const std::atomic<uint64_t>& playing) {
-    if (playing != session) return true;
+struct MicrophonePlayback::Device {
+    Device(const std::vector<float>& samples, uint64_t session, const std::atomic<uint64_t>& playing)
+        : state{samples, session, playing} {}
+    ~Device() { if (opened) ma_device_uninit(&device); }
+
     AudioContext context;
-    if (!context.ready) return false;
-    TakePlayback state{samples, session, playing};
+    TakePlayback state;
+    ma_device device{};
+    bool opened = false;
+    Clock::time_point deadline{};
+    std::optional<Clock::time_point> drain_until;
+};
+
+MicrophonePlayback::MicrophonePlayback() = default;
+MicrophonePlayback::~MicrophonePlayback() = default;
+
+bool MicrophonePlayback::start(const std::vector<float>& samples, uint64_t session,
+                               const std::atomic<uint64_t>& playing) {
+    auto next = std::make_unique<Device>(samples, session, playing);
+    if (!next->context.ready || playing != session) return false;
     auto config = ma_device_config_init(ma_device_type_playback);
     config.playback.format = ma_format_f32;
     config.playback.channels = 1;
@@ -242,117 +270,224 @@ bool play_microphone_take(const std::vector<float>& samples, uint64_t session, c
         if (event->type == ma_device_notification_type_stopped)
             static_cast<TakePlayback*>(event->pDevice->pUserData)->stopped = true;
     };
-    config.pUserData = &state;
-    ma_device device{};
-    if (ma_device_init(&context.value, &config, &device) != MA_SUCCESS) return false;
-    const bool started = playing == session && ma_device_start(&device) == MA_SUCCESS;
-    if (started) {
-        const auto deadline = Clock::now() + std::chrono::seconds(microphone_test_seconds + 2);
-        while (!state.done && !state.stopped && playing == session && Clock::now() < deadline)
-            std::this_thread::sleep_for(5ms);
-        if (state.done)
-            for (int i = 0; i < 20 && !state.stopped && playing == session; ++i) std::this_thread::sleep_for(5ms);
-    }
-    const bool ok = playing != session || (started && state.done && !state.stopped);
-    ma_device_uninit(&device);
+    config.pUserData = &next->state;
+    if (ma_device_init(&next->context.value, &config, &next->device) != MA_SUCCESS) return false;
+    next->opened = true;
+    if (playing != session || ma_device_start(&next->device) != MA_SUCCESS) return false;
+    next->deadline = Clock::now() + std::chrono::seconds(microphone_test_seconds + 2);
+    device_ = std::move(next);
+    return true;
+}
+
+std::optional<bool> MicrophonePlayback::poll() {
+    auto& playback = *device_;
+    const auto now = Clock::now();
+    const auto& state = playback.state;
+    const bool cancelled = state.playing != state.session;
+    const bool stopped = state.stopped;
+    const bool done = state.done;
+    if (done && !playback.drain_until) playback.drain_until = now + 100ms;
+    if (!cancelled && !stopped && now < playback.drain_until.value_or(playback.deadline)) return std::nullopt;
+    const bool ok = cancelled || (done && !stopped);
+    device_.reset();
     return ok;
 }
 
-void record(Recording& target, const std::string& microphone, const fs::path& injection, float monitor_gain,
-            bool low_latency_monitoring,
-            const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
-            const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report) {
+struct MicrophoneCapture::Device {
+    explicit Device(AudioInput settings) : input(std::move(settings)) {}
+    ~Device() { close(); }
+
+    void close() {
+        endpoint.active = nullptr;
+        if (opened) ma_device_uninit(&device);
+        opened = false;
+    }
+
+    std::optional<ma_device_id> default_microphone() {
+        // ALSA's "default" is an alias and cannot identify the resolved device.
+        if (context.value.backend == ma_backend_alsa) return {};
+        ma_device_info* devices = nullptr;
+        ma_uint32 count = 0;
+        if (ma_context_get_devices(&context.value, nullptr, nullptr, &devices, &count) != MA_SUCCESS) return {};
+        for (ma_uint32 i = 0; i < count; ++i)
+            if (devices[i].isDefault) return devices[i].id;
+        return {};
+    }
+
+    bool matches(const AudioInput& requested) {
+        if (!opened || endpoint.invalidated || input.microphone != requested.microphone ||
+            input.monitoring != requested.monitoring || (input.monitoring && input.low_latency != requested.low_latency))
+            return false;
+        if (!input.microphone.empty()) return true;
+        const auto current = default_microphone();
+        return current && prepared_default && ma_device_id_equal(&*current, &*prepared_default);
+    }
+
+    bool open(CaptureState* state = nullptr) {
+        if (!context.ready) return false;
+        std::optional<ma_device_id> chosen;
+        if (input.microphone.empty()) {
+            chosen = default_microphone();
+            if (!state) {
+                if (!chosen) return false;
+                prepared_default = chosen;
+            }
+        } else if (!input.microphone.empty()) {
+            ma_device_info* devices = nullptr;
+            ma_uint32 count = 0;
+            if (ma_context_get_devices(&context.value, nullptr, nullptr, &devices, &count) == MA_SUCCESS) {
+                for (ma_uint32 i = 0; i < count; ++i) {
+                    if (microphone_id(devices[i]) == input.microphone) { chosen = devices[i].id; break; }
+                }
+            }
+            if (!chosen) return false;
+        }
+
+        const auto try_device = [&](ma_device_type type, ma_uint32 rate, bool low_latency) {
+            if (state && (state->released || state->cancelled)) return false;
+            auto config = ma_device_config_init(type);
+            config.capture.pDeviceID = chosen ? &*chosen : nullptr;
+            config.capture.shareMode = config.playback.shareMode = ma_share_mode_shared;
+            config.capture.format = config.playback.format = ma_format_f32;
+            config.capture.channels = config.playback.channels = 1;
+            config.sampleRate = rate;
+            config.periodSizeInMilliseconds = low_latency ? 5 : 10;
+            if (low_latency) {
+                config.periods = 2;
+                config.performanceProfile = ma_performance_profile_low_latency;
+                config.noFixedSizedCallback = MA_TRUE;
+                config.wasapi.usage = ma_wasapi_usage_pro_audio;
+            }
+            config.dataCallback = capture_callback;
+            config.notificationCallback = notify_callback;
+            config.pUserData = &endpoint;
+            opened = ma_device_init(&context.value, &config, &device) == MA_SUCCESS;
+            if (!opened) return false;
+            if (state && !start(*state)) {
+                close();
+                return false;
+            }
+            if (input.monitoring) {
+                const bool duplex = type == ma_device_type_duplex;
+                monitoring = {low_latency ? "low_latency" : duplex ? "standard" : "capture_only",
+                              input.low_latency ? !low_latency : !duplex, device.sampleRate,
+                              device.playback.internalSampleRate, device.playback.internalPeriodSizeInFrames};
+            }
+            return true;
+        };
+
+        if (input.monitoring && input.low_latency) {
+            ma_device_info output{};
+            if (ma_context_get_device_info(&context.value, ma_device_type_playback, nullptr, &output) == MA_SUCCESS) {
+                for (ma_uint32 i = 0; i < output.nativeDataFormatCount; ++i) {
+                    const auto& format = output.nativeDataFormats[i];
+                    if (format.sampleRate && !(format.flags & MA_DATA_FORMAT_FLAG_EXCLUSIVE_MODE)) {
+                        if (try_device(ma_device_type_duplex, format.sampleRate, true)) return true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (input.monitoring && try_device(ma_device_type_duplex, sample_rate, false)) return true;
+        return try_device(ma_device_type_capture, sample_rate, false);
+    }
+
+    bool start(CaptureState& state) {
+        if (state.released || state.cancelled || !state.set_rate(device.sampleRate)) return false;
+        state.target.disconnected = false;
+        endpoint.active.store(&state, std::memory_order_release);
+        if (ma_device_start(&device) == MA_SUCCESS) return true;
+        endpoint.active = nullptr;
+        return false;
+    }
+
+    void stop() {
+        // A normal stop must not report a disconnect. The callback owns no
+        // reference after ma_device_stop() has returned.
+        endpoint.active = nullptr;
+        if (ma_device_stop(&device) != MA_SUCCESS) {
+            endpoint.invalidated = true;
+            close();
+        }
+    }
+
+    AudioInput input;
+    AudioContext context;
+    ma_device device{};
+    CaptureEndpoint endpoint;
+    std::optional<ma_device_id> prepared_default;
+    CaptureMonitoring monitoring;
+    bool opened = false;
+};
+
+MicrophoneCapture::MicrophoneCapture() = default;
+MicrophoneCapture::~MicrophoneCapture() = default;
+
+void MicrophoneCapture::reset() {
+    prepared_.reset();
+}
+
+void MicrophoneCapture::prepare(const AudioInput& input) {
+    if (prepared_ && prepared_->matches(input)) return;
+    reset();
+    auto device = std::make_unique<Device>(input);
+    if (device->open()) prepared_ = std::move(device);
+}
+
+void MicrophoneCapture::record(Recording& target, const AudioInput& input, const fs::path& injection, float monitor_gain,
+                              const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
+                              const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report) {
     struct CloseFlag { Recording& value; ~CloseFlag() { value.closed = true; } } close{target};
     CaptureState state{target, released, cancelled, monitor_gain};
     if (released || cancelled) return;
     if (!injection.empty()) {
-        const auto input = read_wav(injection);
-        if (input.empty()) { target.error = XSL_BAD_REQUEST; return; }
-        state.append(input.data(), input.size());
+        const auto samples = read_wav(injection);
+        if (samples.empty()) { target.error = XSL_BAD_REQUEST; return; }
+        state.append(samples.data(), samples.size());
         if (target.count) report(target.level, true, target.count, {}, {});
         if (target.microphone_test) return;
         while (!released && !cancelled) std::this_thread::sleep_for(5ms);
         return;
     }
-    AudioContext context;
-    if (!context.ready) { target.error = XSL_MIC_UNAVAILABLE; return; }
-    ma_device_info* devices = nullptr;
-    ma_uint32 count = 0;
-    std::optional<ma_device_id> chosen;
-    if (!microphone.empty()) {
-        if (ma_context_get_devices(&context.value, nullptr, nullptr, &devices, &count) == MA_SUCCESS) {
-            for (ma_uint32 i = 0; i < count; ++i) {
-                if (microphone_id(devices[i]) == microphone) { chosen = devices[i].id; break; }
-            }
-        }
-        if (!chosen) { target.error = XSL_MIC_UNAVAILABLE; return; }
-    }
 
-    ma_device device{};
-    const auto start_device = [&](ma_device_type type, ma_uint32 rate, bool low_latency) {
-        target.disconnected = false;
-        auto config = ma_device_config_init(type);
-        config.capture.pDeviceID = chosen ? &*chosen : nullptr;
-        config.capture.format = ma_format_f32;
-        config.capture.channels = 1;
-        config.playback.format = ma_format_f32;
-        config.playback.channels = 1;
-        config.sampleRate = rate;
-        config.periodSizeInMilliseconds = low_latency ? 5 : 10;
-        if (low_latency) {
-            config.periods = 2;
-            config.performanceProfile = ma_performance_profile_low_latency;
-            config.noFixedSizedCallback = MA_TRUE;
-            config.wasapi.usage = ma_wasapi_usage_pro_audio;
+    bool warm = prepared_ && prepared_->matches(input) && prepared_->start(state);
+    Device* active = warm ? prepared_.get() : nullptr;
+    std::unique_ptr<Device> on_demand;
+    const auto start_on_demand = [&] {
+        reset();
+        if (released || cancelled) return false;
+        on_demand = std::make_unique<Device>(input);
+        if (!on_demand->open(&state)) {
+            if (!released && !cancelled) target.error = XSL_MIC_UNAVAILABLE;
+            return false;
         }
-        config.dataCallback = capture_callback;
-        config.notificationCallback = notify_callback;
-        config.pUserData = &state;
-        if (ma_device_init(&context.value, &config, &device) != MA_SUCCESS) return false;
-        if (!released && !cancelled && state.set_rate(device.sampleRate) && ma_device_start(&device) == MA_SUCCESS) return true;
-        ma_device_uninit(&device);
-        return false;
+        active = on_demand.get();
+        return true;
     };
-    bool low_latency_active = false;
-    if (monitor_gain > 0 && low_latency_monitoring) {
-        ma_device_info output{};
-        if (ma_context_get_device_info(&context.value, ma_device_type_playback, nullptr, &output) == MA_SUCCESS) {
-            for (ma_uint32 i = 0; i < output.nativeDataFormatCount; ++i) {
-                const auto& format = output.nativeDataFormats[i];
-                if (format.sampleRate && !(format.flags & MA_DATA_FORMAT_FLAG_EXCLUSIVE_MODE)) {
-                    low_latency_active = start_device(ma_device_type_duplex, format.sampleRate, true);
-                    break;
-                }
-            }
-        }
-    }
-    const bool duplex = low_latency_active || (monitor_gain > 0 && !released && !cancelled &&
-        start_device(ma_device_type_duplex, sample_rate, false));
-    bool recording = duplex;
-    if (!recording && !released && !cancelled) {
-        recording = start_device(ma_device_type_capture, sample_rate, false);
-    }
-    if (!recording) {
-        if (!released && !cancelled) target.error = XSL_MIC_UNAVAILABLE;
-        return;
-    }
+    if (!active && !start_on_demand()) return;
+    struct StopCapture {
+        Device*& active;
+        ~StopCapture() { if (active) active->stop(); }
+    } stop{active};
 
-    CaptureMonitoring monitoring;
-    if (monitor_gain > 0) {
-        monitoring = {low_latency_active ? "low_latency" : duplex ? "standard" : "capture_only",
-                      low_latency_monitoring ? !low_latency_active : !duplex,
-                      device.sampleRate, device.playback.internalSampleRate, device.playback.internalPeriodSizeInFrames};
-    }
     bool started = false;
-    const std::string name = target.microphone_test ? device.capture.name : "";
     auto next_level = Clock::now();
-    while (!released && !cancelled && !target.disconnected) {
+    const auto warm_deadline = next_level + 150ms;
+    while (!released && !cancelled) {
         const auto now = Clock::now();
         const auto count = target.count.load(std::memory_order_acquire);
+        if (warm && !count && (target.disconnected || now >= warm_deadline)) {
+            active->stop();
+            active = nullptr;
+            warm = false;
+            if (!start_on_demand()) return;
+            continue;
+        }
+        if (target.disconnected) break;
         if (count && (!started || now >= next_level)) {
             const auto level = target.microphone_test ? state.interval_peak.exchange(0, std::memory_order_relaxed) :
                 target.level.load(std::memory_order_relaxed);
-            report(level, !started, count, name, monitoring);
+            report(level, !started, count, target.microphone_test ? active->device.capture.name : "", active->monitoring);
             started = true;
             next_level = now + 100ms;
         }
@@ -360,8 +495,12 @@ void record(Recording& target, const std::string& microphone, const fs::path& in
         std::this_thread::sleep_for(5ms);
     }
     const bool disconnected = target.disconnected;
-    ma_device_uninit(&device);
-    if (disconnected) target.error = XSL_MIC_UNAVAILABLE;
+    active->stop();
+    active = nullptr;
+    if (disconnected) {
+        if (warm) reset();
+        target.error = XSL_MIC_UNAVAILABLE;
+    }
 }
 
 } // namespace xsl

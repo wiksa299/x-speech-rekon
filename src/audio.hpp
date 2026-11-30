@@ -17,6 +17,7 @@ struct Recording {
     std::vector<float> samples;
     const bool microphone_test;
     std::atomic<size_t> count{0};
+    std::atomic<int64_t> first_audio_ns{0};
     std::atomic<float> level{0};
     std::atomic<uint32_t> error{XSL_OK};
     std::atomic<bool> closed{false};
@@ -24,7 +25,19 @@ struct Recording {
 };
 
 Json microphone_measurement(const float* samples, size_t count);
-bool play_microphone_take(const std::vector<float>& samples, uint64_t session, const std::atomic<uint64_t>& playing);
+class MicrophonePlayback {
+public:
+    MicrophonePlayback();
+    ~MicrophonePlayback();
+    MicrophonePlayback(const MicrophonePlayback&) = delete;
+    MicrophonePlayback& operator=(const MicrophonePlayback&) = delete;
+    bool start(const std::vector<float>& samples, uint64_t session, const std::atomic<uint64_t>& playing);
+    std::optional<bool> poll();
+
+private:
+    struct Device;
+    std::unique_ptr<Device> device_;
+};
 
 struct CaptureMonitoring {
     const char* mode = nullptr;
@@ -34,9 +47,28 @@ struct CaptureMonitoring {
     uint32_t output_period_frames = 0;
 };
 
-void record(Recording& target, const std::string& microphone, const fs::path& injection, float monitor_gain,
-            bool low_latency_monitoring,
-            const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
-            const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report);
+struct AudioInput {
+    std::string microphone;
+    bool monitoring = false;
+    bool low_latency = false;
+};
+
+class MicrophoneCapture {
+public:
+    MicrophoneCapture();
+    ~MicrophoneCapture();
+    MicrophoneCapture(const MicrophoneCapture&) = delete;
+    MicrophoneCapture& operator=(const MicrophoneCapture&) = delete;
+
+    void prepare(const AudioInput& input);
+    void reset();
+    void record(Recording& target, const AudioInput& input, const fs::path& injection, float monitor_gain,
+                const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
+                const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report);
+
+private:
+    struct Device;
+    std::unique_ptr<Device> prepared_;
+};
 
 } // namespace xsl

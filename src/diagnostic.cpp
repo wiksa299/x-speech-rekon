@@ -46,7 +46,7 @@ public:
     }
 
     void receive(int sender, const XslEvent& event) {
-        if (sender != provider_ || event.version != XSL_ABI_VERSION || event.struct_size < sizeof(event)) return;
+        if (sender != provider_ || event.version != XSL_ABI_VERSION || event.struct_size < XSL_EVENT_BASE_SIZE) return;
         if (event.kind == XSL_SERVICE_STOPPED) {
             lose();
             return;

@@ -63,7 +63,46 @@ std::string wire_frame(const Json& message) {
     return line;
 }
 
+uint64_t protocol_id(const Json& message, const char* field) {
+    const auto& id = message.at(field);
+    if (!id.is_number_unsigned() && (!id.is_number_integer() || id.get<int64_t>() <= 0))
+        throw std::invalid_argument("Invalid engine protocol identifier");
+    const auto value = id.get<uint64_t>();
+    if (!value) throw std::invalid_argument("Zero engine protocol identifier");
+    return value;
+}
+
+std::optional<InferenceEvent> InferenceEvent::parse(const Json& message) {
+    const auto type = message.value("type", "");
+    const auto code = [&](const char* field, uint32_t maximum) {
+        const auto& value = message.at(field);
+        if (!value.is_number_integer() || value.get<uint64_t>() > maximum)
+            throw std::invalid_argument("Invalid engine protocol status");
+        return value.get<uint32_t>();
+    };
+    if (type == "state") return InferenceEvent{Kind::state, protocol_id(message, "generation"), code("state", XSL_MODEL_READY)};
+    if (type == "inference_rejected") {
+        const auto operation = message.value("operation", "");
+        if (operation != "configure" && operation != "unload") throw std::invalid_argument("Invalid inference operation");
+        return InferenceEvent{operation == "configure" ? Kind::configure_rejected : Kind::unload_rejected,
+                              protocol_id(message, "generation")};
+    }
+    if (type == "capture") return InferenceEvent{Kind::capture, protocol_id(message, "session")};
+    if (type == "level") return InferenceEvent{Kind::level, protocol_id(message, "session")};
+    if (type == "result") return InferenceEvent{Kind::result, protocol_id(message, "session"), code("status", XSL_VOCABULARY_LIMIT)};
+    return std::nullopt;
+}
+
 Broker::Broker(Send send, Deliver deliver) : send_(std::move(send)), deliver_(std::move(deliver)) {}
+
+bool Broker::preload_timed_out(Clock::time_point now) const {
+    return ready_ && configuration_ == Configuration::preloading && now >= configure_deadline_;
+}
+
+bool Broker::restart_due(Clock::time_point now) const {
+    return (draining_session_ && now >= drain_deadline_) ||
+           (ready_ && configuration_ != Configuration::confirmed && now >= configure_deadline_);
+}
 
 void Broker::status(XslRequest& out) const {
     out.model_state = model_state_;
@@ -82,16 +121,22 @@ static uint32_t read_terms(const XslRequest& request, std::vector<std::string>& 
     size_t bytes = 0;
     for (uint32_t i = 0; i < request.term_count; ++i) {
         const auto term = request.terms[i];
-        if (term.bytes > XSL_MAX_TERM_BYTES || bytes + term.bytes > XSL_MAX_VOCABULARY_BYTES)
+        if (term.bytes > XSL_MAX_TERM_BYTES)
             return XSL_VOCABULARY_LIMIT;
         if (!term.data || !term.bytes || !valid_utf8({term.data, term.bytes})) return XSL_BAD_REQUEST;
         std::string word(term.data, term.bytes);
         if (seen.insert(word).second) {
+            if (bytes + term.bytes > XSL_MAX_VOCABULARY_BYTES) return XSL_VOCABULARY_LIMIT;
             bytes += term.bytes;
             terms.push_back(std::move(word));
         }
     }
     return XSL_OK;
+}
+
+uint64_t Broker::subscription(int client) const {
+    const auto found = subscribers_.find(client);
+    return found == subscribers_.end() ? 0 : found->second.id;
 }
 
 void Broker::request(int sender, XslRequest& out, Clock::time_point now) {
@@ -103,7 +148,7 @@ void Broker::request(int sender, XslRequest& out, Clock::time_point now) {
     tick(now);
     out.status = XSL_OK;
     if (out.operation == XSL_SUBSCRIBE) {
-        subscribers_.try_emplace(sender);
+        if (!subscription(sender)) subscribers_.emplace(sender, Subscription{++next_subscription_, {}});
         status(out);
         return;
     }
@@ -123,7 +168,7 @@ void Broker::request(int sender, XslRequest& out, Clock::time_point now) {
     case XSL_SET_VOCABULARY: {
         std::vector<std::string> terms;
         out.status = read_terms(out, terms);
-        if (out.status == XSL_OK) subscriber->second = std::move(terms);
+        if (out.status == XSL_OK) subscriber->second.terms = std::move(terms);
         return;
     }
     case XSL_PTT_BEGIN: {
@@ -170,12 +215,13 @@ uint32_t Broker::begin(int client, std::string wav, Clock::time_point now, uint6
         {"wav", std::move(wav)}, {"microphone", settings_.microphone},
         {"sidetone", monitoring}, {"low_latency_monitoring", monitoring && settings_.low_latency_monitoring},
         {"monitor_gain_percent", monitor_gain_percent},
+        {"diagnostic_timings", client == local_client},
         {"early", settings_.early && profile.streaming()},
         {"beam_width", profile.supports_beam() ? settings_.beam_width : 1},
         {"vocabulary_weight", profile.supports_vocabulary_weight() ? settings_.vocabulary_weight : -1.0f},
         {"language", std::move(language)},
         {"terms", client == local_client || !settings_.lexical_bias_enabled() ?
-            std::vector<std::string>{} : subscribers_.at(client)}
+            std::vector<std::string>{} : subscribers_.at(client).terms}
     };
     if (!send_(request)) return XSL_ENGINE_RESTARTING;
     session = id;
@@ -249,6 +295,7 @@ void Broker::abort_session(uint32_t status, uint32_t stage, Clock::time_point no
 void Broker::unload(Clock::time_point now) {
     if (send_({{"type", "unload"}, {"generation", generation_}})) {
         unload_retry_.reset();
+        gpu_weight_bytes_ = 0;
         actual_compute_.clear();
         cpu_fallback_ = false;
         model_state_ = XSL_MODEL_UNLOADED;
@@ -266,13 +313,14 @@ void Broker::finish(uint32_t status_code, uint32_t stage, Json result, Clock::ti
     if (pending_) {
         auto updated = std::move(*pending_);
         pending_.reset();
-        set_settings(std::move(updated), now);
+        set_settings(std::move(updated), now, std::exchange(pending_reidentify_, false));
     }
     if (session.client == microphone_client) {
         deliver_({session.client, XSL_RESULT, status_code, session.id, stage, std::move(result)});
         return;
     }
-    if (ready_ && settled_generation == generation_ && settings_.unload == UnloadPolicy::after_use) {
+    if (ready_ && settled_generation == generation_ && model_state_ != XSL_MODEL_MISSING &&
+        settings_.unload == UnloadPolicy::after_use) {
         if (draining_session_) unload_retry_ = now;
         else unload(now);
     }
@@ -282,55 +330,91 @@ void Broker::finish(uint32_t status_code, uint32_t stage, Json result, Clock::ti
             result["quant"] = session.profile.quant;
             result["revision"] = session.profile.revision;
         }
-        deliver_({session.client, XSL_RESULT, status_code, session.id, stage, std::move(result)});
+        deliver_({session.client, XSL_RESULT, status_code, session.id, stage, std::move(result), subscription(session.client)});
     }
 }
 
 void Broker::accept(const Json& event, Clock::time_point now) {
-    const auto type = event.value("type", "");
-    if (type == "inference_rejected" && event.value("generation", uint64_t(0)) == generation_) {
-        if (event.value("operation", "") == "configure") {
-            configuration_confirmed_ = false;
+    if (const auto decoded = InferenceEvent::parse(event)) accept(*decoded, event, now);
+}
+
+bool Broker::tracks(InferenceEvent event) const {
+    using Kind = InferenceEvent::Kind;
+    if (event.kind == Kind::state || event.kind == Kind::configure_rejected || event.kind == Kind::unload_rejected)
+        return ready_ && event.id == generation_;
+    return (active_ && event.id == active_->id) ||
+           (event.kind == Kind::result && event.id == draining_session_);
+}
+
+void Broker::accept(InferenceEvent event, const Json& payload, Clock::time_point now) {
+    if (!tracks(event)) return;
+    using Kind = InferenceEvent::Kind;
+    if (event.kind == Kind::configure_rejected) {
+        if (configuration_ != Configuration::preloading) {
+            if (configuration_ == Configuration::confirmed) configure_deadline_ = now + 20s;
+            configuration_ = Configuration::awaiting_state;
             configure_retry_ = now + 100ms;
         }
-        else if (event.value("operation", "") == "unload") unload_retry_ = now + 100ms;
-    } else if (type == "state" && event.value("generation", uint64_t(0)) == generation_) {
+    } else if (event.kind == Kind::unload_rejected) {
+        unload_retry_ = now + 100ms;
+    } else if (event.kind == Kind::state) {
+        if (configuration_ != Configuration::confirmed && now >= configure_deadline_) return;
         configure_retry_.reset();
-        const auto state = event.at("state").get<uint32_t>();
-        if (state > XSL_MODEL_READY) throw std::runtime_error("Invalid engine model state");
-        configuration_confirmed_ = true;
-        model_state_ = state;
-        if (model_state_ == XSL_MODEL_READY) {
-            actual_compute_ = event.value("compute", "");
-            cpu_fallback_ = event.value("cpu_fallback", false);
-            last_good_ = settings_.profile;
+        const auto state = event.code;
+        if (state == XSL_MODEL_LOADING) {
+            if (configuration_ == Configuration::awaiting_state) {
+                configuration_ = Configuration::preloading;
+                configure_deadline_ = now + 60s;
+            }
+        } else {
+            configuration_ = Configuration::confirmed;
         }
-        if (model_state_ == XSL_MODEL_MISSING && !active_) recover_profile(now);
-    } else if (type == "result") {
-        const auto session = event.value("session", uint64_t(0));
+        model_state_ = state;
+        gpu_weight_bytes_ = state == XSL_MODEL_READY ? payload.value("gpu_weight_bytes", uint64_t(0)) : 0;
+        if (model_state_ == XSL_MODEL_READY) {
+            actual_compute_ = payload.value("compute", "");
+            cpu_fallback_ = payload.value("cpu_fallback", false);
+            last_good_ = settings_.profile;
+            if (std::exchange(rollback_pending_, false)) rollback_confirmed_ = true;
+        }
+        if (model_state_ == XSL_MODEL_MISSING && !active_) {
+            rollback_pending_ = false;
+            recover_profile(now);
+        }
+    } else if (event.kind == Kind::result) {
+        const auto session = event.id;
         if (session == draining_session_) draining_session_ = 0;
         if (!active_ || session != active_->id) return;
-        const auto code = event.at("status").get<uint32_t>();
-        if (code > XSL_VOCABULARY_LIMIT) throw std::runtime_error("Invalid engine result status");
+        const auto code = event.code;
         const bool revert = active_->client != microphone_client && code == XSL_MODEL_UNAVAILABLE && !pending_;
-        finish(code, XSL_STAGE_NONE, code == XSL_OK ? event : Json::object(), now);
+        Json result = code == XSL_OK ? payload : Json::object();
+        if (code != XSL_OK && payload.contains("first_audio_ns"))
+            result["first_audio_ns"] = payload["first_audio_ns"];
+        if (revert) {
+            model_state_ = XSL_MODEL_MISSING;
+            rollback_pending_ = false;
+        }
+        finish(code, XSL_STAGE_NONE, std::move(result), now);
         if (revert) recover_profile(now);
-    } else if (type == "capture" && active_ && !active_->released && !active_->captured &&
-               event.value("session", uint64_t(0)) == active_->id) {
+    } else if (event.kind == Kind::capture && !active_->released && !active_->captured) {
         active_->captured = true;
         active_->deadline = active_->client == microphone_client ? now + std::chrono::seconds(microphone_test_seconds + 2) :
             active_->accepted + 30s;
-        deliver_({active_->client, XSL_CAPTURE_STARTED, XSL_OK, active_->id});
+        deliver_({active_->client, XSL_CAPTURE_STARTED, XSL_OK, active_->id, XSL_STAGE_NONE, payload, subscription(active_->client)});
     }
 }
 
-void Broker::tick(Clock::time_point now) {
+void Broker::expire_session(Clock::time_point now) {
     if (active_ && now >= active_->deadline) {
         const auto stage = active_->released ? XSL_STAGE_TRANSCRIPTION :
             active_->captured ? XSL_STAGE_CAPTURE : XSL_STAGE_CAPTURE_START;
         abort_session(XSL_TIMEOUT, stage, now);
     }
-    if (!ready_ || active_ || draining_session_) return;
+}
+
+void Broker::tick(Clock::time_point now) {
+    expire_session(now);
+    if (!ready_ || active_ || draining_session_ || restart_due(now)) return;
     if (configure_retry_) {
         if (now >= *configure_retry_) send_configuration(now);
         return;
@@ -341,21 +425,24 @@ void Broker::tick(Clock::time_point now) {
 }
 
 void Broker::recover_profile(Clock::time_point now) {
-    if (last_good_.available() && (last_good_.path != settings_.profile.path ||
-                                  last_good_.sha256 != settings_.profile.sha256)) {
+    if (rollback_allowed_ && settings_.profile.available() && last_good_.available() &&
+        last_good_.path != settings_.profile.path) {
         settings_.profile = last_good_;
+        preload_deferred_ = false;
+        rollback_pending_ = true;
         configure(now);
     }
 }
 
 void Broker::configure(Clock::time_point now) {
     ++generation_;
-    configuration_confirmed_ = false;
+    configuration_ = Configuration::awaiting_state;
     configure_deadline_ = now + 20s;
+    gpu_weight_bytes_ = 0;
     actual_compute_.clear();
     cpu_fallback_ = false;
     last_use_ = now;
-    const bool load = ready_ && settings_.profile.available() && settings_.load == LoadPolicy::on_activate;
+    const bool load = ready_ && should_preload();
     model_state_ = !settings_.profile.available() ? XSL_MODEL_MISSING :
         load ? XSL_MODEL_LOADING : XSL_MODEL_UNLOADED;
     configure_retry_.reset();
@@ -363,28 +450,49 @@ void Broker::configure(Clock::time_point now) {
     if (ready_) send_configuration(now);
 }
 
+bool Broker::should_preload() const {
+    return settings_.profile.available() && !preload_deferred_ &&
+           (settings_.load == LoadPolicy::on_activate || rollback_pending_);
+}
+
 void Broker::send_configuration(Clock::time_point now) {
     const auto& profile = settings_.profile;
-    const bool preload = profile.available() && settings_.load == LoadPolicy::on_activate;
     if (send_({{"type", "configure"}, {"generation", generation_}, {"path", profile.path},
-               {"sha256", profile.sha256}, {"model", profile.id}, {"preload", preload},
+               {"sha256", profile.sha256}, {"model", profile.id}, {"preload", should_preload()},
                {"compute", settings_.compute}, {"cpu_threads", settings_.cpu_threads}}))
         configure_retry_.reset();
     else configure_retry_ = now + 100ms;
 }
 
-void Broker::set_settings(Settings settings, Clock::time_point now) {
+void Broker::set_settings(Settings settings, Clock::time_point now, bool reidentify) {
     if (active_) {
+        pending_reidentify_ = reidentify || (pending_reidentify_ && pending_ &&
+            settings.profile.path == pending_->profile.path && settings.profile.sha256 == pending_->profile.sha256);
         pending_ = std::move(settings);
         return;
     }
+    const bool audio_changed = settings.prepare_microphone != settings_.prepare_microphone ||
+        settings.microphone != settings_.microphone || settings.sidetone != settings_.sidetone ||
+        settings.low_latency_monitoring != settings_.low_latency_monitoring ||
+        (settings.monitor_gain_percent == 0) != (settings_.monitor_gain_percent == 0);
     const bool model_changed = settings_.profile.id != settings.profile.id || settings_.profile.path != settings.profile.path ||
         settings_.profile.sha256 != settings.profile.sha256 || settings_.compute != settings.compute ||
         settings_.load != settings.load;
     if (settings_.unload != settings.unload) unload_retry_.reset();
     settings_ = std::move(settings);
     last_use_ = now;
-    if (model_changed) configure(now);
+    if (model_changed || reidentify) {
+        preload_deferred_ = false;
+        rollback_pending_ = rollback_confirmed_ = false;
+        configure(now);
+    }
+    if (audio_changed && ready_) configure_audio();
+}
+
+void Broker::configure_audio() {
+    send_({{"type", "prepare_audio"}, {"enabled", settings_.prepare_microphone},
+           {"microphone", settings_.microphone}, {"sidetone", settings_.sidetone && settings_.monitor_gain_percent != 0},
+           {"low_latency_monitoring", settings_.low_latency_monitoring}});
 }
 
 void Broker::engine_online(Clock::time_point now) {
@@ -392,11 +500,13 @@ void Broker::engine_online(Clock::time_point now) {
     engine_unavailable_ = XSL_ENGINE_RESTARTING;
     draining_session_ = 0;
     configure(now);
+    if (settings_.prepare_microphone) configure_audio();
 }
 
 void Broker::engine_lost(Clock::time_point now, uint32_t unavailable) {
     ready_ = false;
     engine_unavailable_ = unavailable;
+    gpu_weight_bytes_ = 0;
     actual_compute_.clear();
     cpu_fallback_ = false;
     draining_session_ = 0;
@@ -406,17 +516,17 @@ void Broker::engine_lost(Clock::time_point now, uint32_t unavailable) {
     finish(XSL_ENGINE_LOST, XSL_STAGE_NONE, {}, now);
 }
 
-void Broker::shutdown(Clock::time_point now) {
+void Broker::shutdown() {
     ready_ = false;
     draining_session_ = 0;
     pending_.reset();
     if (active_) send_({{"type", "cancel"}, {"session", active_->id}});
-    finish(XSL_CANCELLED, XSL_STAGE_NONE, {}, now);
-    auto subscribers = std::move(subscribers_);
-    subscribers_.clear();
-    for (const auto& subscriber : subscribers) {
-        deliver_({subscriber.first, XSL_SERVICE_STOPPED, XSL_SERVICE_UNAVAILABLE, 0});
+    active_.reset();
+    for (const auto& subscriber : subscribers_) {
+        deliver_({subscriber.first, XSL_SERVICE_STOPPED, XSL_SERVICE_UNAVAILABLE, 0,
+                  XSL_STAGE_NONE, {}, subscriber.second.id});
     }
+    subscribers_.clear();
 }
 
 } // namespace xsl

@@ -1,0 +1,105 @@
+#include "xspeech_listen.h"
+
+#define CHECK_VALUE(symbol, value) _Static_assert((symbol) == (value), #symbol " changed")
+#define CHECK_FIELD(type, field, offset) CHECK_VALUE(offsetof(type, field), offset)
+#define CHECK_TYPE(type, size, alignment) \
+    CHECK_VALUE(sizeof(type), size); \
+    CHECK_VALUE(_Alignof(type), alignment)
+
+CHECK_VALUE(XSL_ABI_VERSION, 1u);
+CHECK_VALUE(XSL_MESSAGE_REQUEST, 0x58534C01);
+CHECK_VALUE(XSL_MESSAGE_EVENT, 0x58534C02);
+
+CHECK_VALUE(XSL_SUBSCRIBE, 1);
+CHECK_VALUE(XSL_UNSUBSCRIBE, 2);
+CHECK_VALUE(XSL_GET_STATUS, 3);
+CHECK_VALUE(XSL_SET_VOCABULARY, 4);
+CHECK_VALUE(XSL_PTT_BEGIN, 5);
+CHECK_VALUE(XSL_PTT_END, 6);
+CHECK_VALUE(XSL_PTT_CANCEL, 7);
+
+CHECK_VALUE(XSL_OK, 0);
+CHECK_VALUE(XSL_SERVICE_UNAVAILABLE, 1);
+CHECK_VALUE(XSL_BAD_VERSION, 2);
+CHECK_VALUE(XSL_BAD_REQUEST, 3);
+CHECK_VALUE(XSL_NOT_SUBSCRIBED, 4);
+CHECK_VALUE(XSL_BUSY, 5);
+CHECK_VALUE(XSL_MODEL_UNAVAILABLE, 6);
+CHECK_VALUE(XSL_MIC_UNAVAILABLE, 7);
+CHECK_VALUE(XSL_ENGINE_LOST, 8);
+CHECK_VALUE(XSL_ENGINE_RESTARTING, 9);
+CHECK_VALUE(XSL_TIMEOUT, 10);
+CHECK_VALUE(XSL_CANCELLED, 11);
+CHECK_VALUE(XSL_NO_AUDIO, 12);
+CHECK_VALUE(XSL_NO_SPEECH, 13);
+CHECK_VALUE(XSL_STALE_SESSION, 14);
+CHECK_VALUE(XSL_OUTPUT_TRUNCATED, 15);
+CHECK_VALUE(XSL_ENGINE_ERROR, 16);
+CHECK_VALUE(XSL_VOCABULARY_LIMIT, 17);
+CHECK_VALUE(XSL_ENGINE_DISABLED, 18);
+CHECK_VALUE(XSL_ENGINE_SUSPENDED, 19);
+
+CHECK_VALUE(XSL_VOCAB_NONE, 0);
+CHECK_VALUE(XSL_VOCAB_APPLIED, 1);
+CHECK_VALUE(XSL_VOCAB_UNSUPPORTED, 2);
+
+CHECK_VALUE(XSL_CAPTURE_STARTED, 1);
+CHECK_VALUE(XSL_RESULT, 2);
+CHECK_VALUE(XSL_SERVICE_STOPPED, 3);
+
+CHECK_VALUE(XSL_STAGE_NONE, 0);
+CHECK_VALUE(XSL_STAGE_CAPTURE_START, 1);
+CHECK_VALUE(XSL_STAGE_CAPTURE, 2);
+CHECK_VALUE(XSL_STAGE_TRANSCRIPTION, 3);
+
+CHECK_VALUE(XSL_MODEL_MISSING, 0);
+CHECK_VALUE(XSL_MODEL_UNLOADED, 1);
+CHECK_VALUE(XSL_MODEL_LOADING, 2);
+CHECK_VALUE(XSL_MODEL_READY, 3);
+
+CHECK_TYPE(XslString, 16, 8);
+CHECK_FIELD(XslString, data, 0);
+CHECK_FIELD(XslString, bytes, 8);
+
+CHECK_TYPE(XslRequest, 128, 8);
+CHECK_FIELD(XslRequest, version, 0);
+CHECK_FIELD(XslRequest, struct_size, 4);
+CHECK_FIELD(XslRequest, operation, 8);
+CHECK_FIELD(XslRequest, status, 12);
+CHECK_FIELD(XslRequest, session, 16);
+CHECK_FIELD(XslRequest, terms, 24);
+CHECK_FIELD(XslRequest, term_count, 32);
+CHECK_FIELD(XslRequest, model_state, 36);
+CHECK_FIELD(XslRequest, supports_vocabulary, 40);
+CHECK_FIELD(XslRequest, service_status, 44);
+CHECK_FIELD(XslRequest, model_id, 48);
+CHECK_FIELD(XslRequest, quantization, 112);
+CHECK_VALUE(sizeof(((XslRequest *)0)->model_id), 64);
+CHECK_VALUE(sizeof(((XslRequest *)0)->quantization), 16);
+
+CHECK_TYPE(XslPttBeginRequest, 136, 8);
+CHECK_FIELD(XslPttBeginRequest, request, 0);
+CHECK_FIELD(XslPttBeginRequest, monitor_gain_percent, 128);
+
+CHECK_TYPE(XslEvent, 96, 8);
+CHECK_FIELD(XslEvent, version, 0);
+CHECK_FIELD(XslEvent, struct_size, 4);
+CHECK_FIELD(XslEvent, kind, 8);
+CHECK_FIELD(XslEvent, status, 12);
+CHECK_FIELD(XslEvent, session, 16);
+CHECK_FIELD(XslEvent, vocabulary, 24);
+CHECK_FIELD(XslEvent, stage, 28);
+CHECK_FIELD(XslEvent, capture_ms, 32);
+CHECK_FIELD(XslEvent, compute_ms, 36);
+CHECK_FIELD(XslEvent, text, 40);
+CHECK_FIELD(XslEvent, model_id, 48);
+CHECK_FIELD(XslEvent, revision, 56);
+CHECK_FIELD(XslEvent, quantization, 64);
+CHECK_FIELD(XslEvent, language, 72);
+CHECK_VALUE(XSL_EVENT_BASE_SIZE, 80);
+CHECK_FIELD(XslEvent, candidate_count, 80);
+CHECK_FIELD(XslEvent, candidates, 88);
+
+int main(void) {
+    return 0;
+}

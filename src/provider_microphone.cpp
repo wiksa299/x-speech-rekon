@@ -83,10 +83,10 @@ void Provider::draw_micro_indicator() {
 }
 
 std::string Provider::microphone_label() const {
-    if (draft_.microphone.empty())
+    if (preferences_settings_.microphone.empty())
         return tr("system_default");
     for (const auto& mic : microphones_)
-        if (mic.at("id") == draft_.microphone) return mic.at("name").get<std::string>();
+        if (mic.at("id") == preferences_settings_.microphone) return mic.at("name").get<std::string>();
     return tr("selected_microphone_missing");
 }
 
@@ -96,16 +96,16 @@ bool Provider::draw_microphone_selector() {
     bool changed = false;
     ImGui::SetNextItemWidth(-1);
     if (ImGui::BeginCombo("##microphone", current.c_str())) {
-        if (ImGui::Selectable(default_input, draft_.microphone.empty()) && !draft_.microphone.empty()) {
-            draft_.microphone.clear();
+        if (ImGui::Selectable(default_input, preferences_settings_.microphone.empty()) && !preferences_settings_.microphone.empty()) {
+            preferences_settings_.microphone.clear();
             changed = true;
         }
         for (const auto& mic : microphones_) {
             auto id = mic.at("id").get<std::string>();
             const auto name = mic.at("name").get<std::string>();
             ImGui::PushID(id.c_str());
-            if (ImGui::Selectable(name.c_str(), draft_.microphone == id) && draft_.microphone != id) {
-                draft_.microphone = id;
+            if (ImGui::Selectable(name.c_str(), preferences_settings_.microphone == id) && preferences_settings_.microphone != id) {
+                preferences_settings_.microphone = id;
                 changed = true;
             }
             ImGui::PopID();
@@ -117,7 +117,7 @@ bool Provider::draw_microphone_selector() {
 
 void Provider::request_microphone_panel() {
     microphone_panel_requested_ = true;
-    if (broker_.ready()) process_.send({{"type", "microphones"}});
+    if (broker_.ready()) engine_.send({{"type", "microphones"}});
 }
 
 void Provider::draw_microphone_button() {
@@ -132,7 +132,7 @@ void Provider::draw_microphone_button() {
 void Provider::clear_microphone_test() {
     if (microphone_test_.capturing) broker_.cancel_microphone_test(Clock::now());
     if (microphone_test_.session && broker_.ready())
-        process_.send({{"type", "mic_clear"}, {"session", microphone_test_.session}});
+        engine_.send({{"type", "mic_clear"}, {"session", microphone_test_.session}});
     microphone_test_ = {};
 }
 
@@ -162,19 +162,17 @@ void Provider::draw_microphone_panel() {
                 ImGui::BeginDisabled(broker_.busy() || microphone_test_.playing);
                 if (draw_microphone_selector()) {
                     clear_microphone_test();
-                    draft_.profile = broker_.settings().profile;
-                    broker_.set_settings(draft_, Clock::now());
-                    save_preferences();
+                    commit_settings();
                 }
                 ImGui::BeginDisabled(!broker_.ready());
                 if (ImGui::Button(ui_label("refresh_devices")))
-                    process_.send({{"type", "microphones"}});
+                    engine_.send({{"type", "microphones"}});
                 ImGui::EndDisabled();
                 ImGui::EndDisabled();
                 if (!microphone_test_.device.empty()) {
                     ImGui::TextWrapped("%s · %s", tr("captured_from"),
                                        microphone_test_.device.c_str());
-                } else if (draft_.microphone.empty()) {
+                } else if (preferences_settings_.microphone.empty()) {
                     const auto device = std::find_if(microphones_.begin(), microphones_.end(),
                         [](const Json& item) { return item.value("default", false); });
                     if (device != microphones_.end())
@@ -192,7 +190,7 @@ void Provider::draw_microphone_panel() {
                 const auto label = take.playing ? ui_label("stop_playback") :
                     ui_label("play_recording");
                 if (ImGui::Button(label)) {
-                    const auto sent = process_.send({{"type", take.playing ? "mic_stop" : "mic_play"}, {"session", take.session}});
+                    const auto sent = engine_.send({{"type", take.playing ? "mic_stop" : "mic_play"}, {"session", take.session}});
                     if (!take.playing) microphone_test_.playing = sent;
                     microphone_test_.playback_failed = !sent;
                 }
@@ -312,6 +310,7 @@ void Provider::draw_microphone_levels() {
         } else {
             clear_microphone_test();
             take.status = broker_.begin_microphone_test(now, take.session);
+            if (take.status == XSL_OK) wake_flight_loop();
             take.capturing = take.status == XSL_OK;
         }
     }

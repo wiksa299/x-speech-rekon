@@ -24,22 +24,63 @@ extern "C" {
 #define XSL_MAX_MONITOR_GAIN_PERCENT 100u
 
 enum XslOperation {
-    XSL_SUBSCRIBE = 1, XSL_UNSUBSCRIBE, XSL_GET_STATUS, XSL_SET_VOCABULARY,
-    XSL_PTT_BEGIN, XSL_PTT_END, XSL_PTT_CANCEL
+    XSL_SUBSCRIBE = 1,
+    XSL_UNSUBSCRIBE = 2,
+    XSL_GET_STATUS = 3,
+    XSL_SET_VOCABULARY = 4,
+    XSL_PTT_BEGIN = 5,
+    XSL_PTT_END = 6,
+    XSL_PTT_CANCEL = 7
 };
 
 enum XslStatus {
-    XSL_OK = 0, XSL_SERVICE_UNAVAILABLE, XSL_BAD_VERSION, XSL_BAD_REQUEST,
-    XSL_NOT_SUBSCRIBED, XSL_BUSY, XSL_MODEL_UNAVAILABLE, XSL_MIC_UNAVAILABLE,
-    XSL_ENGINE_LOST, XSL_ENGINE_RESTARTING, XSL_TIMEOUT, XSL_CANCELLED,
-    XSL_NO_AUDIO, XSL_NO_SPEECH, XSL_STALE_SESSION, XSL_OUTPUT_TRUNCATED,
-    XSL_ENGINE_ERROR, XSL_VOCABULARY_LIMIT, XSL_ENGINE_DISABLED, XSL_ENGINE_SUSPENDED
+    XSL_OK = 0,
+    XSL_SERVICE_UNAVAILABLE = 1,
+    XSL_BAD_VERSION = 2,
+    XSL_BAD_REQUEST = 3,
+    XSL_NOT_SUBSCRIBED = 4,
+    XSL_BUSY = 5,
+    XSL_MODEL_UNAVAILABLE = 6,
+    XSL_MIC_UNAVAILABLE = 7,
+    XSL_ENGINE_LOST = 8,
+    XSL_ENGINE_RESTARTING = 9,
+    XSL_TIMEOUT = 10,
+    XSL_CANCELLED = 11,
+    XSL_NO_AUDIO = 12,
+    XSL_NO_SPEECH = 13,
+    XSL_STALE_SESSION = 14,
+    XSL_OUTPUT_TRUNCATED = 15,
+    XSL_ENGINE_ERROR = 16,
+    XSL_VOCABULARY_LIMIT = 17,
+    XSL_ENGINE_DISABLED = 18,
+    XSL_ENGINE_SUSPENDED = 19
 };
 
-enum XslVocabulary { XSL_VOCAB_NONE = 0, XSL_VOCAB_APPLIED, XSL_VOCAB_UNSUPPORTED };
-enum XslEventKind { XSL_CAPTURE_STARTED = 1, XSL_RESULT, XSL_SERVICE_STOPPED };
-enum XslStage { XSL_STAGE_NONE = 0, XSL_STAGE_CAPTURE_START, XSL_STAGE_CAPTURE, XSL_STAGE_TRANSCRIPTION };
-enum XslModelState { XSL_MODEL_MISSING = 0, XSL_MODEL_UNLOADED, XSL_MODEL_LOADING, XSL_MODEL_READY };
+enum XslVocabulary {
+    XSL_VOCAB_NONE = 0,
+    XSL_VOCAB_APPLIED = 1,
+    XSL_VOCAB_UNSUPPORTED = 2
+};
+
+enum XslEventKind {
+    XSL_CAPTURE_STARTED = 1,
+    XSL_RESULT = 2,
+    XSL_SERVICE_STOPPED = 3
+};
+
+enum XslStage {
+    XSL_STAGE_NONE = 0,
+    XSL_STAGE_CAPTURE_START = 1,
+    XSL_STAGE_CAPTURE = 2,
+    XSL_STAGE_TRANSCRIPTION = 3
+};
+
+enum XslModelState {
+    XSL_MODEL_MISSING = 0,
+    XSL_MODEL_UNLOADED = 1,
+    XSL_MODEL_LOADING = 2,
+    XSL_MODEL_READY = 3
+};
 
 typedef struct XslString {
     const char *data;
@@ -50,7 +91,9 @@ typedef struct XslString {
  * version, size, operation and status = XSL_SERVICE_UNAVAILABLE before sending.
  * For SET_VOCABULARY, pointers need only live until the call returns.
  * BEGIN fills session. END and CANCEL take that same session.
- * SUBSCRIBE and GET_STATUS return the selected model and service states. */
+ * GET_STATUS also works before subscribing. For SUBSCRIBE and GET_STATUS,
+ * status describes the request, and service_status describes availability.
+ * BUSY can last through transcription after PTT_END. */
 typedef struct XslRequest {
     uint32_t version;
     uint32_t struct_size;
@@ -76,8 +119,10 @@ typedef struct XslPttBeginRequest {
     uint32_t monitor_gain_percent;
 } XslPttBeginRequest;
 
-/* Callback-scoped event. Copy the data needed after the callback returns.
- * Text is present only for a successful terminal result. When available,
+/* Callback-scoped event. Check version and XSL_EVENT_BASE_SIZE before
+ * reading the base event. Copy anything needed after the callback returns.
+ * SERVICE_STOPPED has session zero and ends the subscription and its PTT.
+ * Text is usable only for a successful terminal result. When available,
  * candidates are ordered by the decoder and candidates[0] matches text.
  * Copy both the strings and their byte lengths before returning. Check
  * struct_size >= sizeof(XslEvent) before accessing the candidate fields. */

@@ -1,6 +1,9 @@
 #include "core.hpp"
 #include "activity.hpp"
+#include "preferences_writer.hpp"
+#include "file_lock.hpp"
 
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -11,26 +14,199 @@ static void require(bool condition, const char* description) {
     if (!condition) throw std::runtime_error(description);
 }
 
-int main() {
+template<class Ready>
+static void wait_for(Ready ready, const char* description) {
+    const auto limit = Clock::now() + 3s;
+    while (!ready() && Clock::now() < limit) std::this_thread::sleep_for(2ms);
+    require(ready(), description);
+}
+
+static int blocked_preferences_fixture() {
+    Json request;
+    while (read_frame(std::cin, request)) {
+        const auto& contents = request.at("contents");
+        const auto state = fs::u8path(contents.at("state").get<std::string>());
+        const auto value = contents.at("value").get<int>();
+        std::ofstream(state / std::to_string(value)) << "started";
+        if (value == 4) {
+            auto temp = fs::u8path(request.at("path").get<std::string>());
+            temp += ".tmp";
+            std::ofstream(temp) << "{";
+            std::ofstream(state / "blocked") << "partial write";
+            for (;;) std::this_thread::sleep_for(1s);
+        }
+        if (value == 1 || value == 3) {
+            const auto release = state / ("release-" + std::to_string(value));
+            wait_for([&] { return fs::exists(release); }, "release simulated disk writer");
+        }
+        std::cout << wire_frame({{"type", "preferences_saved"}, {"revision", request.at("revision")},
+                                 {"saved", value == 3}}) << std::flush;
+    }
+    return 0;
+}
+
+static void test_preferences_writer(const fs::path& fixture, const fs::path& engine, const fs::path& folder) {
+    const auto file = folder / "prefs.json";
+    const auto temporary = folder / "prefs.json.tmp";
+    const Json initial = {{"folder", "models"}, {"value", 1}};
+    std::ofstream(file) << initial;
+
+    {
+        PreferencesWriter writer(file, fixture);
+        const auto queue = [&](int value) { writer.save({{"state", folder.u8string()}, {"value", value}}); };
+        queue(1);
+        wait_for([&] { return fs::exists(folder / "1"); }, "first settings write is running");
+        queue(2);
+        queue(3);
+        require(writer.status().requested == 3 && writer.status().pending(), "edits progress while the disk worker waits");
+        std::ofstream(folder / "release-1") << "continue";
+        wait_for([&] { return fs::exists(folder / "3"); }, "latest revision is written next");
+        const auto writing = writer.status();
+        require(writing.completed == 1 && writing.pending() && !writing.failed(), "obsolete failure cannot fail newer revision");
+        require(!fs::exists(folder / "2"), "only the newest queued snapshot is written");
+        std::ofstream(folder / "release-3") << "continue";
+        require(writer.close(), "shutdown flushes the last revision when storage responds");
+    }
+
+    {
+        PreferencesWriter writer(file, fixture);
+        writer.save({{"state", folder.u8string()}, {"value", 4}});
+        wait_for([&] { return fs::exists(folder / "blocked"); }, "auxiliary is blocked during a partial write");
+        const auto started = Clock::now();
+        require(!writer.close(), "shutdown reports an interrupted final write");
+        require(Clock::now() - started < 1s, "shutdown returns while the auxiliary is blocked");
+        require(Json::parse(std::ifstream(file)) == initial, "the last committed preferences survive the interruption");
+    }
+
+    auto changed = initial;
+    changed["value"] = 5;
+    {
+        PreferencesWriter writer(file, engine);
+        writer.save(changed);
+        require(writer.close(), "a new helper can replace an interrupted temporary file");
+        require(Json::parse(std::ifstream(file)) == changed && !fs::exists(temporary),
+                "the recovered preferences retain the model folder");
+    }
+
+    {
+        fs::create_directory(temporary);
+        PreferencesWriter writer(file, engine);
+        writer.save(initial);
+        wait_for([&] { return !writer.status().pending(); }, "storage error is returned");
+        require(writer.status().failed() && Json::parse(std::ifstream(file)) == changed,
+                "failed writes preserve the previous file");
+        require(fs::remove(temporary), "remove storage blocker");
+        writer.save(initial);
+        require(writer.close() && Json::parse(std::ifstream(file)) == initial,
+                "retry succeeds after restoring storage");
+    }
+}
+
+static void test_download_cleanup(const fs::path& engine, const fs::path& folder) {
+    const auto staging = folder / ".xsl-download.part";
+    const auto previous = folder / "model.gguf.123.part";
+    const auto recent = folder / "model.gguf.456.part";
+    const auto unrelated = folder / "other.gguf.123.part";
+    for (const auto& file : {staging, previous, recent, unrelated}) std::ofstream(file) << "incomplete";
+    fs::last_write_time(previous, fs::file_time_type::clock::now() - 25h);
+    fs::last_write_time(unrelated, fs::file_time_type::clock::now() - 25h);
+    Process process(engine);
+    require(process.start(), "start model scanner");
+    const auto scan = [&](uint64_t ticket) {
+        require(process.send({{"type", "scan"}, {"ticket", ticket}, {"path", folder.u8string()},
+                              {"catalog", Json::array({{{"file", "model.gguf"}}})}}), "request model scan");
+        bool scanned = false;
+        wait_for([&] {
+            for (const auto& reply : process.receive()) {
+                if (reply.value("type", "") == "scan" && reply.value("ticket", uint64_t{}) == ticket) {
+                    require(reply.at("status") == "ok", "model scan completes successfully");
+                    scanned = true;
+                }
+            }
+            return scanned;
+        }, "receive model scan");
+    };
+    {
+        const FileLock active_transfer(folder / ".xsl-download.lock");
+        require(bool(active_transfer), "lock partial file for an active transfer");
+        scan(1);
+        require(fs::exists(staging) && fs::exists(previous), "a scan preserves the active staging file");
+    }
+    scan(2);
+    require(!fs::exists(staging) && !fs::exists(previous), "scan reclaims the two orphan formats");
+    require(fs::exists(recent) && fs::exists(unrelated), "scan preserves recent legacy and unrelated partial files");
+
+    const auto verified = folder / "already-verified.gguf";
+    std::ofstream(verified, std::ios::binary) << "abc";
+    std::ofstream(staging) << "new orphan";
+    require(process.send({{"type", "download"}, {"ticket", 3}, {"path", folder.u8string()},
+                          {"entry", {{"id", parakeet_v2_id}, {"file", verified.filename().u8string()},
+                                     {"bytes", 3u}, {"urls", Json::array()}, {"sha256",
+                                     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}}}),
+            "request download with a previously verified model");
+    bool downloaded = false;
+    wait_for([&] {
+        for (const auto& reply : process.receive()) {
+            if (reply.value("type", "") == "download") {
+                require(reply.at("status") == "ok", "existing verified model is still accepted");
+                downloaded = true;
+            }
+        }
+        return downloaded;
+    }, "receive download result");
+    require(!fs::exists(staging) && fs::file_size(verified) == 3, "retry clears only its temporary file");
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--write-preferences")
+            return blocked_preferences_fixture();
+        require(argc == 2, "engine path required");
+        const auto folder = fs::temp_directory_path() / ("xsl-storage-" + std::to_string(Clock::now().time_since_epoch().count()));
+        require(fs::create_directory(folder), "create storage fixture directory");
+        struct Cleanup {
+            fs::path path;
+            ~Cleanup() { std::error_code error; fs::remove_all(path, error); }
+        } cleanup{folder};
+        test_preferences_writer(fs::absolute(argv[0]), argv[1], folder);
+        const auto models = folder / "models";
+        fs::create_directory(models);
+        test_download_cleanup(argv[1], models);
         auto now = Clock::time_point{};
         ActivityProgress microphone;
         microphone.requested_at = now;
         microphone.microphone = true;
         require(microphone.phase() == ActivityPhase::awaiting_audio, "PTT acceptance is not audio");
         microphone.confirm_audio(now + 320ms);
-        require(microphone.phase() == ActivityPhase::capturing && microphone.capture_delay_ms == 320,
+        require(microphone.phase() == ActivityPhase::capturing && microphone.capture_delay_ms() == 320,
                 "first audio confirms capture and records its delay");
         microphone.confirm_audio(now + 500ms);
         microphone.processing_since = now + 650ms;
-        require(microphone.phase() == ActivityPhase::transcribing && microphone.capture_delay_ms == 320,
+        require(microphone.phase() == ActivityPhase::transcribing && microphone.capture_delay_ms() == 320,
                 "release retains the first audio delay");
         ActivityProgress quick_press;
         quick_press.microphone = true;
         quick_press.processing_since = now + 40ms;
         quick_press.confirm_audio(now + 350ms);
-        require(quick_press.phase() == ActivityPhase::released_before_audio && !quick_press.capture_delay_ms,
+        require(quick_press.phase() == ActivityPhase::released_before_audio && !quick_press.capture_delay_ms(),
                 "late audio does not turn a released PTT into listening");
+        ActivityProgress late_notice;
+        late_notice.microphone = true;
+        late_notice.processing_since = now + 30ms;
+        late_notice.confirm_audio(now + 32ms, now + 20ms);
+        require(late_notice.phase() == ActivityPhase::transcribing && late_notice.first_audio_ms() == 20 &&
+                late_notice.confirmation_ms() == 12, "PCM and UI confirmation use different clocks in the timeline");
+        ActivityProgress terminal_only;
+        terminal_only.microphone = true;
+        terminal_only.processing_since = now + 30ms;
+        terminal_only.record_audio(now + 32ms, now + 20ms);
+        require(terminal_only.phase() == ActivityPhase::transcribing && terminal_only.first_audio_ms() == 20 &&
+                !terminal_only.confirmation_ms(), "terminal metadata carries PCM without inventing a confirmation");
+        ActivityProgress no_audio;
+        no_audio.microphone = true;
+        no_audio.processing_since = now + 30ms;
+        require(no_audio.phase() == ActivityPhase::released_before_audio && !no_audio.first_audio_ms(),
+                "release with no audio remains distinct");
         ActivityProgress wave;
         wave.processing_since = now;
         require(wave.phase() == ActivityPhase::transcribing, "WAV tests skip microphone startup");
@@ -67,9 +243,78 @@ int main() {
             broker.request(sender, command.request, now);
             return command.request;
         };
+        {
+            Json config;
+            Broker preload([&](const Json& value) { config = value; return true; }, [](const Delivery&) {});
+            const auto state = [&](uint32_t model_state, Clock::time_point when, uint64_t generation) {
+                preload.accept({{"type", "state"}, {"generation", generation}, {"state", model_state}}, when);
+            };
+            Settings preference;
+            preference.profile = {parakeet_v2_id, "Q8_0", "test", "/model", std::string(64, 'a')};
+            preference.load = LoadPolicy::on_activate;
+            preload.set_settings(preference, now);
+            preload.engine_online(now);
+            require(config.at("preload") == true && preload.restart_due(now + 20s),
+                    "a silent configuration has a twenty-second deadline");
+            const auto generation = config.at("generation").get<uint64_t>();
+            state(XSL_MODEL_LOADING, now + 1s, generation);
+            state(XSL_MODEL_LOADING, now + 58s, generation);
+            require(!preload.service_ready() && !preload.restart_due(now + 60s) &&
+                    preload.preload_timed_out(now + 61s), "duplicate loading cannot extend the preload deadline");
+            state(XSL_MODEL_READY, now + 61s, generation);
+            require(!preload.service_ready() && preload.restart_due(now + 62s), "late success from hung generation ignored");
+            preload.defer_preload(true);
+            preload.engine_lost(now + 62s);
+            preload.engine_online(now + 63s);
+            const auto retry = config.at("generation").get<uint64_t>();
+            require(config.at("preload") == false && preload.settings().load == LoadPolicy::on_activate,
+                    "timeout recovery starts on demand without changing the saved preference");
+            state(XSL_MODEL_LOADING, now + 64s, generation);
+            state(XSL_MODEL_UNLOADED, now + 64s, retry);
+            require(preload.service_ready() && !preload.restart_due(now + 200s), "recovery does not loop");
+            preload.defer_preload(false);
+            preload.engine_lost(now + 200s);
+            preload.engine_online(now + 201s);
+            require(config.at("preload") == true, "manual restart re-enables configured preload");
+            const auto manual = config.at("generation").get<uint64_t>();
+            state(XSL_MODEL_LOADING, now + 202s, manual);
+            state(XSL_MODEL_READY, now + 245s, manual);
+            require(preload.service_ready() && !preload.preload_timed_out(now + 266s), "slow preload can finish");
+        }
+        const auto offline = request(1, XSL_GET_STATUS);
+        require(offline.status == XSL_OK && offline.service_status == XSL_ENGINE_RESTARTING &&
+                offline.model_state == XSL_MODEL_MISSING && !broker.subscription(1),
+                "GET_STATUS reports engine state without subscribing");
         require(request(1, XSL_PTT_BEGIN).status == XSL_NOT_SUBSCRIBED, "no subscription");
-        require(request(1, XSL_SUBSCRIBE).status == XSL_OK, "first subscription");
+        const auto subscription = request(1, XSL_SUBSCRIBE);
+        require(subscription.status == XSL_OK && subscription.service_status == XSL_ENGINE_RESTARTING,
+                "subscription succeeds independently of engine readiness");
         require(request(2, XSL_SUBSCRIBE).status == XSL_OK, "second subscription");
+        const auto first_subscription = broker.subscription(1);
+        require(request(1, XSL_SUBSCRIBE).status == XSL_OK && broker.subscription(1) == first_subscription,
+                "repeated subscribe preserves the live subscription");
+        require(request(1, XSL_UNSUBSCRIBE).status == XSL_OK && !broker.subscription(1) &&
+                request(1, XSL_SUBSCRIBE).status == XSL_OK && broker.subscription(1) != first_subscription,
+                "a replacement subscription has its own identity");
+
+        std::vector<std::string> vocabulary;
+        for (int i = 0; i < 170; ++i) {
+            auto term = std::to_string(i);
+            term.resize(XSL_MAX_TERM_BYTES, 'a');
+            vocabulary.push_back(std::move(term));
+        }
+        std::vector<XslString> entries;
+        for (const auto& term : vocabulary) entries.push_back({term.data(), XSL_MAX_TERM_BYTES});
+        entries.push_back(entries.front());
+        require(request(1, XSL_SET_VOCABULARY, 0, entries.data(), uint32_t(entries.size())).status == XSL_OK,
+                "duplicate terms do not consume the vocabulary byte budget");
+        XslString over_budget{entries.front().data, XSL_MAX_TERM_BYTES};
+        auto extra = std::string(XSL_MAX_TERM_BYTES, 'z');
+        over_budget.data = extra.data();
+        entries.back() = over_budget;
+        require(request(1, XSL_SET_VOCABULARY, 0, entries.data(), uint32_t(entries.size())).status ==
+                XSL_VOCABULARY_LIMIT, "distinct terms still obey the vocabulary byte budget");
+        require(request(1, XSL_SET_VOCABULARY).status == XSL_OK, "clear the limit-test vocabulary");
         require(request(1, XSL_PTT_BEGIN).status == XSL_MODEL_UNAVAILABLE, "no default model");
         require(!broker.service_ready(), "service unavailable before handshake");
 
@@ -102,7 +347,7 @@ int main() {
                     broker.begin_microphone_test(now, microphone_session) == status,
                     "paused engine rejects requests and reports its mode");
         }
-        require(requests.size() == sent_before_pause && broker.subscribers().count(1) == 1,
+        require(requests.size() == sent_before_pause && broker.subscription(1) != 0,
                 "pausing sends no capture and preserves subscriptions");
         broker.engine_online(now);
         require(requests.back().at("cpu_threads") == 3, "CPU thread preference reaches the engine on configuration");
@@ -136,7 +381,9 @@ int main() {
         require(request(2, XSL_PTT_END, one.session).status == XSL_STALE_SESSION, "owner only");
         broker.accept({{"type", "capture"}, {"session", one.session}}, now);
         require(request(1, XSL_PTT_END, one.session).status == XSL_OK, "release");
-        require(request(2, XSL_PTT_BEGIN).status == XSL_BUSY, "busy until terminal");
+        require(request(2, XSL_GET_STATUS).service_status == XSL_OK &&
+                request(2, XSL_PTT_BEGIN).status == XSL_BUSY,
+                "engine ready and PTT busy are independent through transcription");
         broker.accept({{"type", "result"}, {"session", one.session}, {"status", XSL_OK},
                        {"text", "FL250."}, {"candidates", Json::array({"FL250.", "FL 250."})},
                        {"vocabulary", XSL_VOCAB_APPLIED}}, now);
@@ -164,7 +411,7 @@ int main() {
         const auto three = request(2, XSL_PTT_BEGIN);
         require(three.status == XSL_OK && requests.back().at("monitor_gain_percent") == 27,
                 "base PTT uses configured gain after another session overrides it");
-        require(requests.back().at("terms").empty() && broker.subscribers().at(2).size() == 1,
+        require(requests.back().at("terms").empty(),
                 "lexical bias switch suppresses terms without changing the registration");
         broker.accept({{"type", "capture"}, {"session", three.session}}, now);
         now += 30s;
@@ -278,8 +525,15 @@ int main() {
                 requests.back().at("monitor_gain_percent") == 25 && !requests.back().contains("context"),
                 "larger ABI v1 payload uses the registered vocabulary");
         broker.accept({{"type", "result"}, {"session", hints.begin.request.session}, {"status", XSL_NO_AUDIO}}, now);
-        broker.shutdown(now);
-        require(broker.subscribers().empty() && deliveries.back().kind == XSL_SERVICE_STOPPED, "shutdown");
+        const auto at_stop = request(2, XSL_PTT_BEGIN);
+        require(at_stop.status == XSL_OK, "active take at shutdown");
+        const auto before_stop = deliveries.size();
+        broker.shutdown();
+        require(deliveries.size() == before_stop + 2 &&
+                deliveries[before_stop].kind == XSL_SERVICE_STOPPED &&
+                deliveries[before_stop + 1].kind == XSL_SERVICE_STOPPED,
+                "each subscriber receives the shutdown event, with no redundant result");
+        require(broker.subscription(1) == 0 && broker.subscription(2) == 0 && deliveries.back().kind == XSL_SERVICE_STOPPED, "shutdown");
 
         require(valid_utf8("Réglages micrófono") && !valid_utf8("\xed\xa0\x80") &&
                 !valid_utf8("\xf0\x80\x80\x80"), "UTF-8");

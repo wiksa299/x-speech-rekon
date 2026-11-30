@@ -1,8 +1,30 @@
 # X-Speech Listen changelog
 
-## Unreleased
+## 0.1.0-beta.3
+
+- Document inter-plugin status and recovery, and add compile-time checks for the published C ABI v1.
+- Clean up interrupted model downloads without disrupting an active transfer.
+- Limit the time spent waiting for a blocked preferences write during shutdown and retain the last complete file.
+- Preserve PTT results and other acknowledgments when microphone or download telemetry accumulates.
+- Space automatic engine restarts after repeated failures and keep manual restart available during the retry delay.
+- Save a confirmed model selection independently of the active PTT and report the status of the latest settings write.
+- Keep input enumeration and microphone test operations responsive during model loading and inference.
+- Centralize helper supervision and complete pending results before handling a closed connection.
+- Recover from stalled model preload and allow a manual restart during loading.
+- Recover models moved in the current folder and allow reidentifying a replacement at the same path.
+- Follow the system default when using a prepared microphone and preserve PCM timing across fast PTT releases.
+- Avoid rehashing unchanged Fluid weights during selection and exercise the default quantizations in Windows CI.
+
+- Fix delivery of buffered PTT results during engine shutdown and isolate queued events by subscription.
+- Recover corrupt Fluid downloads without overwriting existing files and clean temporary weights after forced engine stops.
+- Add opt-in microphone preparation, next-cycle PTT notification and capture timing diagnostics.
+- Preserve valid preferences when another field is malformed. Report vocabulary bias only when the decoder uses prepared terms.
 
 - Rename the plugin and Windows package to X-Speech Listen. Use the Listen signatures, datarefs and ABI v1 header for integrations.
+- Package Linux x86-64 with CPU and Vulkan.
+- Add a macOS arm64 build with CPU, precompiled Metal shaders and Core Audio.
+- Update to transcribe.cpp 0.5.2 with GGML 1.1.0 and retain the Listen decoding and Fluid Speech changes.
+- Show resident engine RAM and GPU memory in Settings and Diagnostics. Include the timings of the last recognition test in Diagnostics.
 
 - Offer the compact Fluid Speech Pro Q8_0 conversion from CrispASR and run its residual encoder block in transcribe.cpp. Existing FluidVoice Pro files remain loadable.
 - Align the settings window with X-Speech Speak. Wrap controls in narrow windows, show the active models path between the field and the buttons while editing, and support system clipboard shortcuts in the folder field.
@@ -26,4 +48,4 @@ First Windows x64 beta for X-Plane 12.4.4 or later.
 - Microphone setup and monitoring, audio file tests, an in-flight capture indicator, request history and copyable diagnostics.
 - English, French and Spanish interfaces for both plugins. Follow the simulator language or save a manual choice. Additional translations can be supplied as JSON files.
 
-The beta package targets Windows x64. See the [installation instructions](README.md#install-and-test-on-windows).
+The beta package targets Windows x64. See the [installation instructions](README.md#install-and-test).

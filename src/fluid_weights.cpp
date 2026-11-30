@@ -64,7 +64,7 @@ bool write_weights(std::string_view recipe, const fs::path& source, const fs::pa
 } // namespace
 
 bool FluidWeights::prepare(const std::string& id, const fs::path& original, std::string_view digest,
-                           const std::atomic<bool>& stop) {
+                           const std::atomic<bool>& stop, const fs::path& scratch) {
     if (!path_.empty()) return true;
     constexpr size_t digest_bytes = 64;
     constexpr size_t hash_offset = 4;
@@ -76,7 +76,7 @@ bool FluidWeights::prepare(const std::string& id, const fs::path& original, std:
         recipe.substr(hash_offset, digest_bytes) != digest) return false;
 
     std::error_code error;
-    const auto temporary = fs::temp_directory_path(error);
+    const auto temporary = scratch.empty() ? fs::temp_directory_path(error) : scratch;
     if (error) return false;
     const auto folder = temporary / ("xsl-model-" + std::to_string(Clock::now().time_since_epoch().count()));
     if (!fs::create_directory(folder, error)) return false;

@@ -83,6 +83,7 @@ static void test_preferences_writer(const fs::path& fixture, const fs::path& eng
     {
         PreferencesWriter writer(file, engine);
         writer.save(changed);
+        wait_for([&] { return !writer.status().pending(); }, "wait for recovery on a newly started helper");
         require(writer.close(), "a new helper can replace an interrupted temporary file");
         require(Json::parse(std::ifstream(file)) == changed && !fs::exists(temporary),
                 "the recovered preferences retain the model folder");
@@ -97,6 +98,7 @@ static void test_preferences_writer(const fs::path& fixture, const fs::path& eng
                 "failed writes preserve the previous file");
         require(fs::remove(temporary), "remove storage blocker");
         writer.save(initial);
+        wait_for([&] { return !writer.status().pending(); }, "wait for the retry after restoring storage");
         require(writer.close() && Json::parse(std::ifstream(file)) == initial,
                 "retry succeeds after restoring storage");
     }

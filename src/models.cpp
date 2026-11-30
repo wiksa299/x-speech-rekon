@@ -45,7 +45,9 @@ bool stale_download_partial(const fs::directory_entry& item, const Json& catalog
     if (timestamp.empty() || timestamp.find_first_not_of("0123456789") != std::string_view::npos) return false;
     const auto model = std::string_view(filename).substr(0, separator);
     const bool known = std::any_of(catalog.begin(), catalog.end(), [&](const Json& entry) {
-        return entry.is_object() && entry.contains("file") && entry.at("file") == model;
+        const auto file = entry.find("file");
+        return file != entry.end() && file->is_string() &&
+            std::string_view(file->get_ref<const std::string&>()) == model;
     });
     if (!known) return false;
     // Older builds did not lock the directory. Give any remaining transfers time to finish.

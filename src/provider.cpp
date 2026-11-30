@@ -165,10 +165,6 @@ void Provider::restart_engine(bool recovery) {
         reset_engine(XSL_ENGINE_RESTARTING, now);
     }
     recovery_pending_ = !scheduled;
-    if (!scheduled) return;
-    auto settings = runtime_settings();
-    settings.cpu_threads = preferences_settings_.cpu_threads;
-    broker_.set_settings(std::move(settings), now);
 }
 
 void Provider::reset_engine(uint32_t status, Clock::time_point now) {

@@ -47,6 +47,7 @@ struct Begin {
           terms(request.value("terms", std::vector<std::string>{})), language(request.value("language", "")),
           gain(std::min(request.value("monitor_gain_percent", XSL_DEFAULT_MONITOR_GAIN_PERCENT),
                         XSL_MAX_MONITOR_GAIN_PERCENT)),
+          cpu_threads(request.value("cpu_threads", 0)),
           beam(std::clamp(request.value("beam_width", 1), 1, int(XSL_MAX_CANDIDATES))),
           boost(std::clamp(request.value("vocabulary_weight", -1.0f), -1.0f, 4.0f)),
           microphone_test(request.value("microphone_test", false)), timings(request.value("diagnostic_timings", false)),
@@ -59,7 +60,7 @@ struct Begin {
     std::vector<std::string> terms;
     std::string language;
     uint32_t gain;
-    int beam;
+    int cpu_threads, beam;
     float boost;
     bool microphone_test, timings, early;
 };
@@ -69,11 +70,10 @@ struct Configure {
         : generation(protocol_id(request, "generation")), path(request.value("path", "")),
           sha256(request.value("sha256", "")), compute(request.value("compute", "cpu")),
           model(request.value("model", "")), scratch(fs::u8path(request.value("scratch", ""))),
-          threads(request.value("cpu_threads", 0)), preload(request.value("preload", false)) {}
+          preload(request.value("preload", false)) {}
     uint64_t generation;
     std::string path, sha256, compute, model;
     fs::path scratch;
-    int threads;
     bool preload;
 };
 
@@ -357,7 +357,6 @@ private:
         path_ = std::move(next.path);
         sha256_ = std::move(next.sha256);
         requested_compute_ = std::move(next.compute);
-        cpu_threads_ = next.threads;
         model_id_ = std::move(next.model);
         generation_ = next.generation;
         if (path_.empty()) state(XSL_MODEL_MISSING);
@@ -663,7 +662,6 @@ private:
     std::unique_ptr<transcribe_model, decltype(&transcribe_model_free)> model_{nullptr, transcribe_model_free};
     std::string path_, sha256_, model_id_;
     std::string requested_compute_ = "cpu", actual_compute_;
-    int cpu_threads_ = 0;
     uint64_t generation_ = 0;
 };
 
@@ -697,8 +695,8 @@ Json Engine::transcribe(Control& control) {
     transcribe_session_params session_parameters{};
     transcribe_session_params_init(&session_parameters);
     const auto cores = std::max(1u, std::thread::hardware_concurrency());
-    session_parameters.n_threads = requested_compute_ == "cpu" && cpu_threads_ > 0 ?
-        std::min(cpu_threads_, static_cast<int>(cores)) : default_cpu_threads(cores);
+    session_parameters.n_threads = requested_compute_ == "cpu" && request.cpu_threads > 0 ?
+        std::min(request.cpu_threads, static_cast<int>(cores)) : default_cpu_threads(cores);
     transcribe_session* raw_session = nullptr;
     if (transcribe_session_init(model_.get(), &session_parameters, &raw_session) != TRANSCRIBE_OK)
         return error(XSL_ENGINE_ERROR);

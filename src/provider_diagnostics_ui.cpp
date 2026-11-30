@@ -23,15 +23,17 @@ std::string incident_time(std::time_t when) {
 } // namespace
 
 std::vector<std::pair<std::string, std::string>> Provider::engine_memory_fields() const {
-    const auto memory_value = [&](const char* key, bool estimate) -> std::string {
-        if (!broker_.ready() || !engine_memory_.contains(key) || !engine_memory_.at(key).is_number_unsigned())
-            return "—";
+    const auto format_memory = [&](double bytes) -> std::string {
         char buffer[48];
-        std::snprintf(buffer, sizeof(buffer), "%s%.0f %s", estimate ? "≈ " : "",
-                      engine_memory_.at(key).get<double>() / (1024 * 1024), tr("memory_unit"));
+        std::snprintf(buffer, sizeof(buffer), "%.0f %s", bytes / (1024 * 1024), tr("memory_unit"));
         return buffer;
     };
-    std::vector<std::pair<std::string, std::string>> fields = {{tr("engine_ram"), memory_value("ram_bytes", false)}};
+    const auto memory_value = [&](const char* key) -> std::string {
+        if (!broker_.ready() || !engine_memory_.contains(key) || !engine_memory_.at(key).is_number_unsigned())
+            return "—";
+        return format_memory(engine_memory_.at(key).get<double>());
+    };
+    std::vector<std::pair<std::string, std::string>> fields = {{tr("engine_ram"), memory_value("ram_bytes")}};
     const auto& compute = broker_.settings().compute;
     if (compute == "cpu") return fields;
 
@@ -42,12 +44,9 @@ std::vector<std::pair<std::string, std::string>> Provider::engine_memory_fields(
         engine_memory_.contains("compute") && engine_memory_.at("compute") == compute;
     if (current && engine_memory_.contains("gpu_shared") && engine_memory_.at("gpu_shared").is_boolean())
         shared = engine_memory_.at("gpu_shared").get<bool>();
-    const auto measured = current ? memory_value("gpu_bytes", true) : "—";
+    const auto measured = current ? memory_value("gpu_bytes") : "—";
     if (measured == "—" && broker_.gpu_weight_bytes() && !broker_.cpu_fallback()) {
-        char buffer[48];
-        std::snprintf(buffer, sizeof(buffer), "≈ %.0f %s",
-                      double(broker_.gpu_weight_bytes()) / (1024 * 1024), tr("memory_unit"));
-        fields.emplace_back(tr("engine_gpu_weights"), buffer);
+        fields.emplace_back(tr("engine_gpu_weights"), format_memory(double(broker_.gpu_weight_bytes())));
     } else {
         fields.emplace_back(tr(shared ? "engine_gpu_shared" : "engine_vram"), measured);
     }

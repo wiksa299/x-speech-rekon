@@ -216,6 +216,7 @@ uint32_t Broker::begin(int client, std::string wav, Clock::time_point now, uint6
         {"sidetone", monitoring}, {"low_latency_monitoring", monitoring && settings_.low_latency_monitoring},
         {"monitor_gain_percent", monitor_gain_percent},
         {"diagnostic_timings", client == local_client},
+        {"cpu_threads", settings_.cpu_threads},
         {"early", settings_.early && profile.streaming()},
         {"beam_width", profile.supports_beam() ? settings_.beam_width : 1},
         {"vocabulary_weight", profile.supports_vocabulary_weight() ? settings_.vocabulary_weight : -1.0f},
@@ -459,7 +460,7 @@ void Broker::send_configuration(Clock::time_point now) {
     const auto& profile = settings_.profile;
     if (send_({{"type", "configure"}, {"generation", generation_}, {"path", profile.path},
                {"sha256", profile.sha256}, {"model", profile.id}, {"preload", should_preload()},
-               {"compute", settings_.compute}, {"cpu_threads", settings_.cpu_threads}}))
+               {"compute", settings_.compute}}))
         configure_retry_.reset();
     else configure_retry_ = now + 100ms;
 }

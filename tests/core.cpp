@@ -352,7 +352,6 @@ int main(int argc, char** argv) {
         require(requests.size() == sent_before_pause && broker.subscription(1) != 0,
                 "pausing sends no capture and preserves subscriptions");
         broker.engine_online(now);
-        require(requests.back().at("cpu_threads") == 3, "CPU thread preference reaches the engine on configuration");
         require(request(1, XSL_PTT_BEGIN).status == XSL_ENGINE_RESTARTING, "wait for configuration acknowledgement");
         confirm_configuration();
         require(broker.service_ready(), "engine online");
@@ -378,6 +377,12 @@ int main(int argc, char** argv) {
         require(requests.back().at("terms") == Json::array({"flight level"}), "snapshot");
         require(requests.back().at("beam_width") == 3 && requests.back().at("vocabulary_weight") == 1.5f,
                 "decode settings snapshot");
+        require(requests.back().at("cpu_threads") == 3, "PTT snapshots the configured CPU threads");
+        const auto sent_before_thread_change = requests.size();
+        settings.cpu_threads = 2;
+        broker.set_settings(settings, now);
+        require(requests.size() == sent_before_thread_change && broker.settings().cpu_threads == 3,
+                "thread change waits for the current PTT to finish");
         require(request(1, XSL_SET_VOCABULARY, 0, &replace, 1).status == XSL_OK, "replace in flight");
         require(request(2, XSL_PTT_BEGIN).status == XSL_BUSY, "busy");
         require(request(2, XSL_PTT_END, one.session).status == XSL_STALE_SESSION, "owner only");
@@ -386,6 +391,7 @@ int main(int argc, char** argv) {
         require(request(2, XSL_GET_STATUS).service_status == XSL_OK &&
                 request(2, XSL_PTT_BEGIN).status == XSL_BUSY,
                 "engine ready and PTT busy are independent through transcription");
+        const auto sent_before_result = requests.size();
         broker.accept({{"type", "result"}, {"session", one.session}, {"status", XSL_OK},
                        {"text", "FL250."}, {"candidates", Json::array({"FL250.", "FL 250."})},
                        {"vocabulary", XSL_VOCAB_APPLIED}}, now);
@@ -393,6 +399,8 @@ int main(int argc, char** argv) {
                 deliveries.back().result.at("quant") == "Q8_0" &&
                 deliveries.back().result.at("candidates") == Json::array({"FL250.", "FL 250."}),
                 "targeted delivery of ranked text");
+        require(requests.size() == sent_before_result && broker.service_ready() && broker.settings().cpu_threads == 2,
+                "thread change applies without reconfiguring the model or restarting the engine");
         settings.low_latency_monitoring = true;
         settings.monitor_gain_percent = 27;
         broker.set_settings(settings, now);
@@ -401,6 +409,7 @@ int main(int argc, char** argv) {
                 requests.back().at("monitor_gain_percent") == 40 && requests.back().at("low_latency_monitoring") == true,
                 "gain and low-latency mode apply to this capture");
         require(requests.back().at("terms") == Json::array({"ready"}), "new vocabulary");
+        require(requests.back().at("cpu_threads") == 2, "the next PTT uses the new thread count");
         now += 3s;
         broker.tick(now);
         require(deliveries.back().status == XSL_TIMEOUT &&

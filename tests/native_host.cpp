@@ -592,7 +592,7 @@ int main(int argc, char** argv) {
             wait([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "original model ready");
             draw(1);
             draw(1);
-            click(80, 512); // Use this model.
+            click(80, 488); // Use this model.
             wait([&] { return read_trace().find("\nreplacement.gguf\n") != std::string::npos; }, "replacement identification requested");
             require(provider_request(XSL_SUBSCRIBE).status == XSL_OK, "subscribe to recognition");
             const auto take = provider_request();
@@ -749,9 +749,9 @@ int main(int argc, char** argv) {
             settings_window.bottom = settings_window.top - 1800;
             draw(1);
             draw(1);
-            click(80, 1543);
+            click(80, 1382);
             draw(1);
-            click(100, 1654); // Français in the expanded interface-language selector.
+            click(100, 1493); // Français in the expanded interface-language selector.
             require(menu_labels[1] == "Réglages" && menu_labels[2] == "Afficher le diagnostic", "manual override reaches both plugins");
             language = xplm_Language_English;
             draw(1);
@@ -872,7 +872,7 @@ int main(int argc, char** argv) {
         provider_window.right = default_right;
         provider_window.bottom = provider_window.top - 838;
         click(48, 28);
-        click(100, 743); // Models folder text field.
+        click(100, 723); // Models folder text field.
         draw(1);
         const auto window_id = reinterpret_cast<XPLMWindowID>(&provider_window);
         require(keyboard_window == window_id, "models folder field captures keyboard focus");
@@ -903,7 +903,7 @@ int main(int argc, char** argv) {
         draw_while_pasting();
         require(!keyboard_window, "switching tabs releases keyboard focus");
         click(48, 28);
-        click(100, 743); // Field has the same position while the draft differs.
+        click(100, 723); // Field has the same position while the draft differs.
         key(0, xplm_ControlFlag | xplm_DownFlag, 'A');
         draw(1);
         key(0, xplm_UpFlag, 'A');
@@ -921,7 +921,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(10ms);
         } while (Clock::now() < copy_field_deadline);
         require(copied_path == model_folder.u8string(), "folder clipboard preserves Unicode and ignores a paste after focus loss");
-        click(52, 806); // Apply is below the active path shown while editing.
+        click(52, 782); // Apply is below the active path shown while editing.
         draw(1);
         require(!keyboard_window, "applying models folder releases keyboard focus");
         const auto wait_for_folder = [&](const fs::path& expected) {
@@ -935,7 +935,7 @@ int main(int argc, char** argv) {
             require(false, "models folder preference saved");
         };
         wait_for_folder(model_folder);
-        click(201, 786); // Use default on Linux, where Browse is absent.
+        click(201, 760); // Use default on Linux, where Browse is absent.
         wait_for_folder(root / "models");
 
         click(180, 111); // Suspend.

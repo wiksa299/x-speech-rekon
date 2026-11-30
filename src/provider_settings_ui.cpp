@@ -4,7 +4,6 @@
 #include <XPLMUtilities.h>
 #include <algorithm>
 #include <cstdio>
-#include <limits>
 
 namespace xsl {
 
@@ -33,6 +32,22 @@ bool next_action_button(const char* label) {
     const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right) ImGui::SameLine();
     return ImGui::Button(label);
+}
+
+bool reset_weight_button() {
+    const float size = ImGui::GetFrameHeight();
+    ImGui::PushStyleColor(ImGuiCol_Button, {0, 0, 0, 0});
+    const bool reset = ImGui::Button("##reset-vocabulary-weight", {size, size});
+    ImGui::PopStyleColor();
+    const auto min = ImGui::GetItemRectMin();
+    const ImVec2 center{min.x + size / 2, min.y + size / 2};
+    const auto color = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->PathArcToFast(center, 5, 7, 17);
+    draw->PathStroke(color, ImDrawFlags_None, 1.5f);
+    draw->AddLine({center.x - 4.5f, center.y - 5.5f}, {center.x - 4.5f, center.y - 2.5f}, color, 1.5f);
+    draw->AddLine({center.x - 4.5f, center.y - 2.5f}, {center.x - 1.5f, center.y - 2.5f}, color, 1.5f);
+    return reset;
 }
 } // namespace
 
@@ -85,9 +100,14 @@ bool Provider::draw_engine_settings() {
     if (enabled && engine_failure_) ImGui::TextWrapped("%s", tr(engine_failure_));
 
     ImGui::BeginDisabled(busy);
-    bool next_enabled = enabled;
-    if (ImGui::Checkbox(ui_label("enable_engine"), &next_enabled))
-        change_engine_mode(next_enabled ? EngineMode::enabled : EngineMode::disabled);
+    ImGui::PushStyleColor(ImGuiCol_Button, enabled ? ImVec4{.17f, .36f, .25f, 1} : ImVec4{.42f, .20f, .22f, 1});
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, enabled ? ImVec4{.22f, .43f, .31f, 1} : ImVec4{.51f, .26f, .28f, 1});
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, enabled ? ImVec4{.25f, .48f, .34f, 1} : ImVec4{.58f, .30f, .32f, 1});
+    const auto toggle = std::string(tr(enabled ? "engine_enabled" : "engine_disabled")) + "###engine-enabled";
+    if (ImGui::Button(toggle.c_str()))
+        change_engine_mode(enabled ? EngineMode::disabled : EngineMode::enabled);
+    ImGui::PopStyleColor(3);
+    ImGui::SetItemTooltip("%s", tr(enabled ? "disable_engine" : "enable_engine"));
     ImGui::BeginDisabled(!enabled);
     if (next_action_button(ui_label(suspended ? "resume_engine" : "suspend_engine")))
         change_engine_mode(suspended ? EngineMode::enabled : EngineMode::suspended);
@@ -104,10 +124,11 @@ bool Provider::draw_engine_settings() {
     const bool columns = show_threads && wide &&
         ImGui::BeginTable("engine-compute", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
     if (columns) ImGui::TableNextColumn();
-    const bool changed = draw_compute();
+    bool changed = draw_compute();
     if (show_threads) {
         if (columns) ImGui::TableNextColumn();
         ImGui::TextUnformatted(tr("cpu_threads"));
+        ImGui::SetItemTooltip("%s", tr("cpu_threads_next_transcription"));
         char available[96];
         std::snprintf(available, sizeof(available), tr("cpu_threads_available"), unsigned(available_cpu_threads_));
         const float room = ImGui::GetContentRegionAvail().x;
@@ -117,13 +138,15 @@ bool Provider::draw_engine_settings() {
         const auto preview = std::to_string(preferences_settings_.cpu_threads);
         if (ImGui::BeginCombo("##cpu-threads", preview.c_str())) {
             for (int count = 1; count <= available_cpu_threads_; ++count) {
-                if (ImGui::Selectable(std::to_string(count).c_str(), count == preferences_settings_.cpu_threads)) {
+                if (ImGui::Selectable(std::to_string(count).c_str(), count == preferences_settings_.cpu_threads) &&
+                    count != preferences_settings_.cpu_threads) {
                     preferences_settings_.cpu_threads = count;
-                    save_preferences();
+                    changed = true;
                 }
             }
             ImGui::EndCombo();
         }
+        ImGui::SetItemTooltip("%s", tr("cpu_threads_next_transcription"));
         if (inline_count) ImGui::SameLine();
         ImGui::TextDisabled("%s", available);
     }
@@ -137,18 +160,22 @@ bool Provider::draw_engine_settings() {
         const char* device = broker_.cpu_fallback() ? tr("cpu_fallback") : actual.c_str();
         ImGui::TextWrapped("%s · %s", tr("effective_compute"), device);
     }
-    if (show_threads)
-        ImGui::TextDisabled("%s", tr("threads_apply_on_restart"));
     const auto memory = engine_memory_fields();
+    const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     for (size_t index = 0; index < memory.size(); ++index) {
         const auto& [label, value] = memory[index];
-        ImGui::TextWrapped("%s · %s", label.c_str(), value.c_str());
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
-            const auto* hint = index == 0 ? "engine_ram_hint" :
-                label == tr("engine_gpu_shared") ? "engine_gpu_shared_hint" :
-                label == tr("engine_gpu_weights") ? "engine_gpu_weights_hint" : "engine_gpu_memory_hint";
-            ImGui::SetTooltip("%s", tr(hint));
-        }
+        const auto width = ImGui::CalcTextSize(label.c_str()).x + spacing + ImGui::CalcTextSize(value.c_str()).x;
+        if (wide && index && ImGui::GetItemRectMax().x + 2 * spacing + width <= right) ImGui::SameLine(0, 2 * spacing);
+        ImGui::BeginGroup();
+        ImGui::TextDisabled("%s", label.c_str());
+        ImGui::SameLine();
+        ImGui::TextUnformatted(value.c_str());
+        ImGui::EndGroup();
+        const auto* hint = index == 0 ? "engine_ram_hint" :
+            label == tr("engine_gpu_shared") ? "engine_gpu_shared_hint" :
+            label == tr("engine_gpu_weights") ? "engine_gpu_weights_hint" : "engine_gpu_memory_hint";
+        ImGui::SetItemTooltip("%s", tr(hint));
     }
     return changed;
 }
@@ -246,17 +273,10 @@ bool Provider::draw_models() {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         const auto* artifact = selected_entry();
         const auto measured_ram = artifact ? artifact->find("peak_cpu_ram_mib") : Json::const_iterator{};
-        if (artifact && measured_ram != artifact->end() && measured_ram->is_number_unsigned() &&
-            *measured_ram > 0 && *measured_ram <= std::numeric_limits<unsigned>::max() - 5) {
-            const auto peak = measured_ram->get<unsigned>();
+        if (artifact && measured_ram != artifact->end() && measured_ram->is_number_unsigned() && *measured_ram > 0) {
+            const auto peak = measured_ram->get<uint64_t>();
             const char* level = peak < 600 ? "model_ram_light" : peak < 1000 ? "model_ram_medium" : "model_ram_heavy";
-            auto ram = std::to_string((peak + 5) / 10 * 10);
-            for (auto offset = ram.size(); offset > 3;) {
-                offset -= 3;
-                ram.insert(offset, tr("model_ram_thousands_separator"));
-            }
-            ImGui::TextWrapped("%s · ~ %s %s · %s", tr(level), ram.c_str(),
-                               tr("model_ram_unit"), tr(model->description_key));
+            ImGui::TextWrapped("%s · %s", tr(level), tr(model->description_key));
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::BeginTooltip()) {
                 ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 26 * ImGui::GetFontSize());
                 ImGui::TextUnformatted(tr("model_ram_tooltip"));
@@ -425,20 +445,28 @@ bool Provider::draw_recognition_settings() {
         }
     }
     bool early = active.streaming() && preferences_settings_.early;
-    ImGui::BeginDisabled(!active.streaming());
-    if (ImGui::Checkbox(ui_label("early_decoding"), &early)) {
+    if (active.streaming() && ImGui::Checkbox(ui_label("early_decoding"), &early)) {
         preferences_settings_.early = early;
         changed = true;
     }
-    ImGui::EndDisabled();
     if (active.supports_beam()) {
-        const char* modes[] = {ui_label("greedy_decoding"), "2", "3", "4"};
-        int index = preferences_settings_.beam_width - 1;
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(tr("decoding_paths"));
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::Combo("##decoding-paths", &index, modes, int(XSL_MAX_CANDIDATES))) {
-            preferences_settings_.beam_width = index + 1;
-            changed = true;
+        ImGui::SetItemTooltip("%s", tr("decoding_paths_hint"));
+        const auto button_width = ImGui::GetFrameHeight() + 6.f;
+        const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+        const auto right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        if (ImGui::GetItemRectMax().x + XSL_MAX_CANDIDATES * (spacing + button_width) <= right) ImGui::SameLine();
+        for (int paths = 1; paths <= int(XSL_MAX_CANDIDATES); ++paths) {
+            const bool selected = preferences_settings_.beam_width == paths;
+            if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+            if (ImGui::Button(std::to_string(paths).c_str(), {button_width, 0}) && !selected) {
+                preferences_settings_.beam_width = paths;
+                changed = true;
+            }
+            ImGui::SetItemTooltip("%s", tr("decoding_paths_hint"));
+            if (selected) ImGui::PopStyleColor();
+            if (paths < int(XSL_MAX_CANDIDATES)) ImGui::SameLine();
         }
     }
     if (active.supports_vocabulary()) {
@@ -451,20 +479,32 @@ bool Provider::draw_recognition_settings() {
         }
         if (active.supports_vocabulary_weight()) {
             ImGui::BeginDisabled(!enabled);
-            ImGui::TextUnformatted(tr("vocabulary_weight"));
+            const auto* label = tr("vocabulary_weight");
+            const float spacing = ImGui::GetStyle().ItemSpacing.x;
+            const float button_width = ImGui::GetFrameHeight();
+            const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            if (ImGui::GetItemRectMax().x + ImGui::CalcTextSize(label).x + 3 * spacing + button_width + 120 <= right)
+                ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(label);
+            ImGui::SetItemTooltip("%s", tr("vocabulary_weight_help"));
+            ImGui::SameLine();
             float weight = preferences_settings_.vocabulary_weight < 0.0f ? (active.moonshine_small() ? 2.0f : 3.0f) :
                 preferences_settings_.vocabulary_weight;
-            ImGui::SetNextItemWidth(-std::max(85.0f, ImGui::CalcTextSize(tr("auto")).x + 24.0f));
-            if (ImGui::SliderFloat("##vocabulary-weight", &weight, 0.0f, 4.0f, "%.1f")) {
+            ImGui::SetNextItemWidth(-(button_width + spacing));
+            if (ImGui::SliderFloat("##vocabulary-weight", &weight, 0.0f, 4.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
                 preferences_settings_.vocabulary_weight = weight;
                 changed = true;
             }
+            ImGui::SetItemTooltip("%s", tr("vocabulary_weight_help"));
             ImGui::SameLine();
             ImGui::BeginDisabled(preferences_settings_.vocabulary_weight < 0.0f);
-            if (ImGui::Button(ui_label("auto"))) {
+            if (reset_weight_button()) {
                 preferences_settings_.vocabulary_weight = -1.0f;
                 changed = true;
             }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", tr("reset_vocabulary_weight"));
             ImGui::EndDisabled();
             ImGui::EndDisabled();
         }

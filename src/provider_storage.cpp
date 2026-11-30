@@ -129,7 +129,6 @@ void Provider::load_preferences() {
 Settings Provider::runtime_settings() const {
     auto settings = preferences_settings_;
     settings.profile = broker_.requested_profile();
-    settings.cpu_threads = broker_.settings().cpu_threads;
     return settings;
 }
 

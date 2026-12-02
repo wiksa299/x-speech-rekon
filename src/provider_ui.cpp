@@ -24,16 +24,6 @@ const char* Provider::status_label(uint32_t code) {
     }
 }
 
-void Provider::emphasized_text(const char* text, float extra_size) {
-    const auto pos = ImGui::GetCursorScreenPos();
-    auto* font = ImGui::GetFont();
-    const float size = ImGui::GetFontSize() + extra_size;
-    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    ImGui::GetWindowDrawList()->AddText(font, size, pos, ImGui::GetColorU32(ImGuiCol_Text), text, nullptr, width);
-    const auto bounds = font->CalcTextSizeA(size, std::numeric_limits<float>::max(), width, text);
-    ImGui::Dummy({0, bounds.y + 2});
-}
-
 const char* Provider::test_source_label(TestSource type) {
     switch (type) {
     case TestSource::reference:
@@ -57,6 +47,18 @@ const char* Provider::activity_status(uint32_t status, uint32_t stage, TestSourc
     return status_label(status);
 }
 
+ImVec4 Provider::request_status_color(uint32_t status) {
+    switch (status) {
+    case XSL_OK: return green_text;
+    case XSL_BUSY:
+    case XSL_ENGINE_RESTARTING: return amber_text;
+    case XSL_CANCELLED:
+    case XSL_ENGINE_DISABLED:
+    case XSL_ENGINE_SUSPENDED: return ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    default: return red_text;
+    }
+}
+
 const char* Provider::latency_label(TestSource source) {
     return source == TestSource::microphone ?
         tr("release_latency") :
@@ -73,11 +75,39 @@ void Provider::setting_tooltip(const char* key) {
     }
 }
 
-bool Provider::checkbox_with_help(const char* key, bool* value, const char* hint) {
+void Provider::settings_label(const char* key, const char* hint) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, control_label_gap});
+    ImGui::TextWrapped("%s", tr(key));
+    ImGui::PopStyleVar();
+    if (hint) setting_tooltip(hint);
+}
+
+bool Provider::begin_paired_fields(const char* id) {
+    if (ImGui::GetContentRegionAvail().x < paired_fields_min_width) return false;
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {ImGui::GetStyle().CellPadding.x, control_label_gap * .5f});
+    if (ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) return true;
+    ImGui::PopStyleVar();
+    return false;
+}
+
+void Provider::end_paired_fields() {
+    ImGui::EndTable();
+    ImGui::PopStyleVar();
+}
+
+bool Provider::settings_checkbox(const char* key, bool* value, const char* hint) {
+    const auto font_size = ImGui::GetFontSize();
+    const auto height = std::max(16.f, font_size);
+    const auto& style = ImGui::GetStyle();
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {style.FramePadding.x, (height - font_size) * .5f});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, {control_label_gap, style.ItemInnerSpacing.y});
     const bool changed = ImGui::Checkbox(ui_label(key), value);
-    auto label_start = ImGui::GetItemRectMin();
-    label_start.x += ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x;
-    if (ImGui::IsMouseHoveringRect(label_start, ImGui::GetItemRectMax())) setting_tooltip(hint);
+    ImGui::PopStyleVar(2);
+    if (hint) {
+        auto label_start = ImGui::GetItemRectMin();
+        label_start.x += height + control_label_gap;
+        if (ImGui::IsMouseHoveringRect(label_start, ImGui::GetItemRectMax())) setting_tooltip(hint);
+    }
     return changed;
 }
 

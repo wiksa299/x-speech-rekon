@@ -1,18 +1,43 @@
-# Apply the public build's Listen changes to the pinned source or a source override.
-function(xsl_apply_transcribe_listen source_dir)
+include("${CMAKE_CURRENT_LIST_DIR}/PruneTranscribe.cmake")
+
+function(xsl_prepare_transcribe upstream source_dir)
     find_package(Git REQUIRED)
+    set(listen "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen.patch")
+    set(audit "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-audit.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${listen}" "${audit}")
+
+    # Stage from the original source on every configure. Publish only changed files so
+    # a no-op configure preserves Ninja's timestamps and caller-supplied sources.
+    set(stage "${source_dir}-stage")
+    file(REMOVE_RECURSE "${stage}")
+    file(COPY "${upstream}/" DESTINATION "${stage}" PATTERN ".git" EXCLUDE PATTERN "build" EXCLUDE)
     get_filename_component(parent "${source_dir}" DIRECTORY)
     set(command "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${parent}" "${GIT_EXECUTABLE}" apply)
-    set(audit "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-audit.patch")
-    execute_process(COMMAND ${command} --check --reverse "${audit}"
-        WORKING_DIRECTORY "${source_dir}" RESULT_VARIABLE applied ERROR_QUIET)
-    if(applied EQUAL 0)
-        return()
+    if(EXISTS "${stage}/include/transcribe/listen.h")
+        # Also accept overrides with these exact patches already applied.
+        execute_process(COMMAND ${command} --check --reverse "${audit}" WORKING_DIRECTORY "${stage}"
+            RESULT_VARIABLE audit_applied OUTPUT_QUIET ERROR_QUIET)
+        if(audit_applied EQUAL 0)
+            execute_process(COMMAND ${command} --reverse "${audit}" WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
+        endif()
+        execute_process(COMMAND ${command} --reverse "${listen}" WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
     endif()
-    if(NOT EXISTS "${source_dir}/include/transcribe/listen.h")
-        execute_process(COMMAND ${command} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen.patch"
-            WORKING_DIRECTORY "${source_dir}" COMMAND_ERROR_IS_FATAL ANY)
-    endif()
-    execute_process(COMMAND ${command} "${audit}"
-        WORKING_DIRECTORY "${source_dir}" COMMAND_ERROR_IS_FATAL ANY)
+    foreach(patch IN ITEMS "${listen}" "${audit}")
+        execute_process(COMMAND ${command} "${patch}" WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
+    endforeach()
+    xsl_prune_transcribe("${stage}")
+
+    file(GLOB_RECURSE old_files LIST_DIRECTORIES false RELATIVE "${source_dir}" "${source_dir}/*")
+    foreach(file IN LISTS old_files)
+        if(NOT EXISTS "${stage}/${file}")
+            file(REMOVE "${source_dir}/${file}")
+        endif()
+    endforeach()
+    file(GLOB_RECURSE files LIST_DIRECTORIES false RELATIVE "${stage}" "${stage}/*")
+    foreach(file IN LISTS files)
+        get_filename_component(directory "${source_dir}/${file}" DIRECTORY)
+        file(MAKE_DIRECTORY "${directory}")
+        file(COPY_FILE "${stage}/${file}" "${source_dir}/${file}" ONLY_IF_DIFFERENT)
+    endforeach()
+    file(REMOVE_RECURSE "${stage}")
 endfunction()

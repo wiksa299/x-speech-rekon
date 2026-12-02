@@ -36,6 +36,7 @@ struct FileRequest {
     bool matches(uint64_t ticket) const { return id != 0 && id == ticket; }
     bool expired(Clock::time_point now) const { return id != 0 && now >= deadline; }
 };
+inline constexpr auto download_inactivity_limit = std::chrono::minutes(30);
 
 enum class TestSource { microphone, reference, wav };
 
@@ -47,7 +48,6 @@ struct Incident {
 };
 
 struct Activity {
-    uint64_t sequence;
     int client;
     uint64_t session;
     std::string name;
@@ -59,6 +59,7 @@ struct Activity {
     std::optional<uint32_t> latency_ms;
     TestSource source = TestSource::microphone;
     bool pending = false;
+    bool expanded = false;
     bool model_was_loaded = false;
 };
 
@@ -96,6 +97,11 @@ private:
     void on_file_event(const std::string& type, const Json& message, Clock::time_point now);
     static bool usable_model(const Json& model);
     void dispatch_events();
+    static void validate_result(const Json& message, bool microphone_test);
+    void apply_microphone_result(const Delivery& event);
+    std::optional<uint32_t> update_activity(const Delivery& event);
+    void apply_test_event(const Delivery& event, std::optional<uint32_t> latency);
+    void deliver_to_subscriber(const Delivery& event);
     void add_activity(int client, uint64_t session, uint32_t status, std::string name,
                       TestSource source, bool model_was_loaded, Clock::time_point now);
     Activity* pending_activity(int client, uint64_t session);
@@ -124,14 +130,18 @@ private:
 
     static const char* status_label(uint32_t code);
     static const char* activity_status(uint32_t status, uint32_t stage, TestSource source);
+    static ImVec4 request_status_color(uint32_t status);
     static const char* test_source_label(TestSource source);
     static const char* latency_label(TestSource source);
-    static void emphasized_text(const char* text, float extra_size = 3);
     static void setting_tooltip(const char* key);
-    static bool checkbox_with_help(const char* key, bool* value, const char* hint);
+    static void settings_label(const char* key, const char* hint = nullptr);
+    static bool begin_paired_fields(const char* id);
+    static void end_paired_fields();
+    static bool settings_checkbox(const char* key, bool* value, const char* hint = nullptr);
     static constexpr float paired_fields_min_width = 470.f;
     static constexpr ImVec4 green_text{0.57f, 0.84f, 0.68f, 1};
     static constexpr ImVec4 amber_text{0.94f, 0.73f, 0.46f, 1};
+    static constexpr ImVec4 red_text{0.93f, 0.58f, 0.59f, 1};
     static constexpr ImVec4 primary_button{0.16f, 0.36f, 0.57f, 1};
 
     void draw();
@@ -186,7 +196,6 @@ private:
     EngineMode engine_mode_ = EngineMode::enabled;
     int available_cpu_threads_ = 1;
     bool manually_restarting_ = false;
-    uint64_t activity_sequence_ = 0;
     std::vector<Delivery> pending_events_;
     Json catalog_ = Json::array(), models_ = Json::array(), microphones_ = Json::array(), compute_devices_ = Json::array();
     Settings preferences_settings_;
@@ -206,6 +215,7 @@ private:
     bool ticking_ = false, scan_truncated_ = false;
     FileRequest scan_ticket_, identify_ticket_, browse_ticket_, download_ticket_, wav_ticket_, memory_ticket_;
     uint32_t engine_status_ = XSL_ENGINE_RESTARTING, test_status_ = XSL_OK;
+    uint32_t test_stage_ = XSL_STAGE_NONE;
     const char* engine_failure_ = nullptr;
     TestSource test_source_ = TestSource::microphone;
     std::optional<uint32_t> test_latency_ms_;

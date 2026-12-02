@@ -62,6 +62,7 @@ unsigned rescheduled = 0, service_stopped = 0;
 uint64_t captured_session = 0, delivered_session = 0;
 int current = 0, drawn = 0;
 int vertices = 0, mouse_x = 0, mouse_y = 0;
+std::vector<std::pair<float, float>>* activity_card_bounds = nullptr;
 XPLMWindowID keyboard_window = nullptr;
 int settings_min_width = 0;
 std::string prefs;
@@ -301,7 +302,22 @@ void XPLMDrawCalls(const XPLMMesh_t* mesh, int count, const XPLMDrawCall_t* comm
     require(mesh && mesh->vertex_count > 0 && mesh->index_count > 0, "draw mesh");
     vertices += mesh->vertex_count;
     for (int i = 0; i < count; ++i) {
-        require(commands[i].tex_ref != nullptr && commands[i].element_count % 3 == 0, "draw call");
+        const auto& call = commands[i];
+        require(call.tex_ref != nullptr && call.element_count % 3 == 0, "draw call");
+        if (activity_card_bounds) {
+            for (int index = call.idx_offset; index < call.idx_offset + call.element_count; index += 3) {
+                ImDrawVert triangle[3];
+                for (int corner = 0; corner < 3; ++corner) {
+                    const auto vertex = call.vtx_offset + mesh->indices[index + corner];
+                    std::memcpy(&triangle[corner], mesh->vertices + 5 * vertex, sizeof(ImDrawVert));
+                }
+                if (!std::all_of(std::begin(triangle), std::end(triangle), [](const auto& vertex) {
+                    return vertex.col == IM_COL32(42, 45, 51, 255);
+                })) continue;
+                const auto y = {triangle[0].pos.y, triangle[1].pos.y, triangle[2].pos.y};
+                activity_card_bounds->emplace_back(std::min(y), std::max(y));
+            }
+        }
         ++drawn;
     }
 }
@@ -328,10 +344,14 @@ int main(int argc, char** argv) {
             require(floating.bounds() == Window::Bounds{360, 900, 920, 400}, "right grip shares the top-left anchor");
             Window headings([&] {
                 const auto& fonts = ImGui::GetIO().Fonts->Fonts;
-                require(fonts.Size == 2 && fonts[0]->FontSize == 16 && fonts[1]->FontSize == 18,
-                        "section headings have their own baked font size");
+                require(fonts.Size == 3 && fonts[0]->FontSize == 16 && fonts[1]->FontSize == 18 &&
+                        fonts[2]->FontSize == 19, "headings and transcripts have their own baked font sizes");
+                if (fonts[0]->FindGlyphNoFallback(0x65e5))
+                    require(fonts[2]->FindGlyphNoFallback(0x65e5), "transcripts share the available CJK fallback");
                 headings.section_heading("Microphone indicator");
+                headings.transcript("Heading select, two seven zero. 日");
             }, 450, 260, {}, xplm_WindowDecorationRoundRectangle, true);
+            headings.include_glyphs("日");
             auto& heading_host = plugins[0].window;
             const int before = drawn;
             heading_host.drawWindowFunc(reinterpret_cast<XPLMWindowID>(&heading_host), heading_host.refcon);
@@ -592,7 +612,7 @@ int main(int argc, char** argv) {
             wait([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "original model ready");
             draw(1);
             draw(1);
-            click(80, 454); // Use this model.
+            click(80, 464); // Use this model.
             wait([&] { return read_trace().find("\nreplacement.gguf\n") != std::string::npos; }, "replacement identification requested");
             require(provider_request(XSL_SUBSCRIBE).status == XSL_OK, "subscribe to recognition");
             const auto take = provider_request();
@@ -749,9 +769,9 @@ int main(int argc, char** argv) {
             settings_window.bottom = settings_window.top - 1800;
             draw(1);
             draw(1);
-            click(80, 924);
+            click(80, 1000);
             draw(1);
-            click(100, 1035); // Français in the expanded interface-language selector.
+            click(100, 1119); // Français in the expanded interface-language selector.
             require(menu_labels[1] == "Réglages" && menu_labels[2] == "Afficher le diagnostic", "manual override reaches both plugins");
             language = xplm_Language_English;
             draw(1);
@@ -761,17 +781,48 @@ int main(int argc, char** argv) {
             require(provider_request(XSL_PTT_END, session.session).status == XSL_OK, "release original PTT");
             until([&] { return delivered_session == session.session; }, "original subscriber received the result");
             require(delivered_text == "Heading select." && delivered_language == "en", "transcript and ASR language preserved");
+            const auto followup = provider_request();
+            require(followup.status == XSL_OK, "second activity request accepted");
+            until([&] { return captured_session == followup.session; }, "second capture started");
+            require(provider_request(XSL_PTT_END, followup.session).status == XSL_OK, "release second request");
+            until([&] { return delivered_session == followup.session; }, "second result added to activity");
             click(255, 28); // Activity.
+            std::vector<std::pair<float, float>> spans;
             vertices = 0;
+            activity_card_bounds = &spans;
             draw(1);
+            activity_card_bounds = nullptr;
+            // ImGui can draw multiple child backgrounds in the parent's mesh.
+            std::sort(spans.begin(), spans.end());
+            std::vector<std::pair<float, float>> cards;
+            for (const auto& [top, bottom] : spans) {
+                if (cards.empty() || top > cards.back().second) cards.emplace_back(top, bottom);
+                else cards.back().second = std::max(cards.back().second, bottom);
+            }
+            require(cards.size() == 2, "two activity card backgrounds");
+            // Rounded borders have a half-pixel antialiasing edge on each side.
+            require(cards[1].first - cards[0].second >= 8.f && cards[1].first - cards[0].second <= 9.f,
+                    "eight units between activity cards");
+            require(cards[0].second - cards[0].first >= 61.f && cards[0].second - cards[0].first <= 62.f,
+                    "two-line activity card is 62 units high");
             const auto collapsed_card = vertices;
-            click(49, 122);
+            click(49, static_cast<int>(cards[0].first) + 20);
             vertices = 0;
             draw(1);
             require(vertices > collapsed_card, "expanding the request draws recognition and timing details");
 
+            const auto overflow = provider_request();
+            require(overflow.status == XSL_OK, "PTT accepted before flooding Activity");
+            for (int i = 0; i < 1000; ++i) {
+                require(provider_request().status == XSL_BUSY, "busy requests enter the bounded Activity history");
+                draw(1);
+            }
+            require(provider_request(XSL_PTT_CANCEL, overflow.session).status == XSL_OK,
+                    "the active request survives overflowing the history");
+            until([] { return read_dataref(XSL_DATAREF_SERVICE_READY); }, "overflow capture cancelled");
+
             click(125, 28); // Microphone.
-            click(80, 398); // Start the guided test.
+            click(80, 408); // Start the guided test.
             require(read_dataref(XSL_DATAREF_PTT_BUSY), "Microphone tab can start the guided test");
             click(255, 28); // Leave Microphone with the capture active.
             require(!read_dataref(XSL_DATAREF_PTT_BUSY), "switching tabs cancels the guided test");
@@ -887,7 +938,8 @@ int main(int argc, char** argv) {
         provider_window.right = default_right;
         provider_window.bottom = provider_window.top - 838;
         click(48, 28);
-        click(100, 688); // Models folder text field.
+        constexpr int folder_field_y = 704;
+        click(100, folder_field_y); // Models folder text field.
         draw(1);
         const auto window_id = reinterpret_cast<XPLMWindowID>(&provider_window);
         require(keyboard_window == window_id, "models folder field captures keyboard focus");
@@ -918,7 +970,7 @@ int main(int argc, char** argv) {
         draw_while_pasting();
         require(!keyboard_window, "switching tabs releases keyboard focus");
         click(48, 28);
-        click(100, 688); // Field has the same position while the draft differs.
+        click(100, folder_field_y); // Field has the same position while the draft differs.
         key(0, xplm_ControlFlag | xplm_DownFlag, 'A');
         draw(1);
         key(0, xplm_UpFlag, 'A');
@@ -936,7 +988,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(10ms);
         } while (Clock::now() < copy_field_deadline);
         require(copied_path == model_folder.u8string(), "folder clipboard preserves Unicode and ignores a paste after focus loss");
-        click(52, 756); // Apply is below the active path shown while editing.
+        click(52, 776); // Apply is below the active path shown while editing.
         draw(1);
         require(!keyboard_window, "applying models folder releases keyboard focus");
         const auto wait_for_folder = [&](const fs::path& expected) {
@@ -950,7 +1002,7 @@ int main(int argc, char** argv) {
             require(false, "models folder preference saved");
         };
         wait_for_folder(model_folder);
-        click(201, 728); // Use default on Linux, where Browse is absent.
+        click(201, 746); // Use default on Linux, where Browse is absent.
         wait_for_folder(root / "models");
 
         click(180, 111); // Suspend.

@@ -5,10 +5,6 @@
 #include <algorithm>
 
 namespace xsl {
-namespace {
-constexpr ImVec4 red_text{0.96f, 0.60f, 0.60f, 1};
-} // namespace
-
 void Provider::update_micro_indicator() {
     if (!show_micro_indicator_) {
         if (micro_window_) micro_window_->hide();
@@ -40,27 +36,25 @@ void Provider::update_micro_indicator() {
 
 void Provider::draw_micro_settings() {
     window_.section_heading(tr("microphone_indicator"));
-    bool changed = ImGui::Checkbox(ui_label("show_in_flight"),
-                                   &show_micro_indicator_);
-    changed |= ImGui::Checkbox(ui_label("show_requesting_plugin"), &show_micro_requester_);
-    const bool paired = ImGui::GetContentRegionAvail().x >= paired_fields_min_width &&
-        ImGui::BeginTable("indicator-opacity", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
+    bool changed = settings_checkbox("show_in_flight", &show_micro_indicator_);
+    changed |= settings_checkbox("show_requesting_plugin", &show_micro_requester_);
+    const bool paired = begin_paired_fields("indicator-opacity");
     if (paired) ImGui::TableNextColumn();
-    ImGui::TextUnformatted(tr("background_opacity"));
+    settings_label("background_opacity");
     if (paired) {
         ImGui::TableNextColumn();
-        ImGui::TextUnformatted(tr("border_opacity"));
+        settings_label("border_opacity");
         ImGui::TableNextColumn();
     }
     ImGui::SetNextItemWidth(-1);
     changed |= ImGui::SliderInt("##background-opacity", &micro_opacity_, 0, 100, "%d%%",
                                 ImGuiSliderFlags_AlwaysClamp);
     if (paired) ImGui::TableNextColumn();
-    else ImGui::TextUnformatted(tr("border_opacity"));
+    else settings_label("border_opacity");
     ImGui::SetNextItemWidth(-1);
     changed |= ImGui::SliderInt("##border-opacity", &micro_border_opacity_, 0, 100, "%d%%",
                                 ImGuiSliderFlags_AlwaysClamp);
-    if (paired) ImGui::EndTable();
+    if (paired) end_paired_fields();
     if (changed) {
         update_micro_indicator();
         save_preferences();
@@ -87,7 +81,7 @@ void Provider::draw_micro_indicator() {
     draw->AddLine({at.x + 6, at.y + 21}, {at.x + 14, at.y + 21}, ink, 1.5f);
     ImGui::Indent(27);
     ImGui::PushStyleColor(ImGuiCol_Text, color);
-    emphasized_text(state);
+    ImGui::TextWrapped("%s", state);
     ImGui::PopStyleColor();
     if (show_micro_requester_ && active != history_.end()) {
         const char* name = active->client == local_client ? test_source_label(active->source) : active->name.c_str();
@@ -147,7 +141,7 @@ void Provider::draw_microphone_page() {
     }
     bool changed = false;
     if (ImGui::BeginChild("mic-input", {}, settings_panel_flags)) {
-        window_.section_heading(tr("audio_input"));
+        window_.section_heading(tr("audio_input"), true);
         ImGui::BeginDisabled(broker_.busy() || microphone_test_.playing);
         const char* refresh = ui_label("refresh_devices");
         const auto button_width = ImGui::CalcTextSize(refresh, nullptr, true).x + 2 * ImGui::GetStyle().FramePadding.x;
@@ -170,7 +164,7 @@ void Provider::draw_microphone_page() {
                 ImGui::TextWrapped("%s · %s", tr("detected_default"),
                                    device->at("name").get_ref<const std::string&>().c_str());
         }
-        changed |= checkbox_with_help("prepare_microphone", &preferences_settings_.prepare_microphone,
+        changed |= settings_checkbox("prepare_microphone", &preferences_settings_.prepare_microphone,
                                       "prepare_microphone_hint");
         ImGui::EndDisabled();
     }
@@ -183,21 +177,20 @@ void Provider::draw_microphone_page() {
     if (ImGui::BeginChild("monitoring-settings", {}, settings_panel_flags)) {
         window_.section_heading(tr("monitoring"));
         ImGui::BeginDisabled(broker_.busy());
-        changed = checkbox_with_help("enable_monitoring", &preferences_settings_.sidetone, "monitoring_tooltip");
+        changed = settings_checkbox("enable_monitoring", &preferences_settings_.sidetone, "monitoring_tooltip");
         if (preferences_settings_.sidetone) {
             const char* modes[] = {tr("standard"), tr("low_latency")};
             int mode = preferences_settings_.low_latency_monitoring ? 1 : 0;
             int gain = static_cast<int>(preferences_settings_.monitor_gain_percent);
-            const bool paired = ImGui::GetContentRegionAvail().x >= paired_fields_min_width &&
-                ImGui::BeginTable("monitoring-controls", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
+            const bool paired = begin_paired_fields("monitoring-controls");
             if (paired) {
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(tr("monitoring_mode"));
+                settings_label("monitoring_mode");
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(tr("monitoring_volume"));
+                settings_label("monitoring_volume");
                 ImGui::TableNextColumn();
             } else {
-                ImGui::TextUnformatted(tr("monitoring_mode"));
+                settings_label("monitoring_mode");
             }
             ImGui::SetNextItemWidth(-1);
             if (ImGui::Combo("##monitoring-mode", &mode, modes, IM_ARRAYSIZE(modes))) {
@@ -205,14 +198,14 @@ void Provider::draw_microphone_page() {
                 changed = true;
             }
             if (paired) ImGui::TableNextColumn();
-            else ImGui::TextUnformatted(tr("monitoring_volume"));
+            else settings_label("monitoring_volume");
             ImGui::SetNextItemWidth(-1);
             if (ImGui::SliderInt("##monitoring-volume", &gain, 0, XSL_MAX_MONITOR_GAIN_PERCENT, "%d%%",
                                  ImGuiSliderFlags_AlwaysClamp)) {
                 preferences_settings_.monitor_gain_percent = static_cast<uint32_t>(gain);
                 changed = true;
             }
-            if (paired) ImGui::EndTable();
+            if (paired) end_paired_fields();
         }
         ImGui::EndDisabled();
         if (changed) commit_settings();
@@ -230,8 +223,9 @@ void Provider::draw_microphone_levels() {
     window_.section_heading(tr("microphone_check"));
     const char* status = status_label(take.status);
     const char* guide = tr("microphone_test_instructions");
-    ImVec4 color = take.status == XSL_OK ? green_text : amber_text;
+    ImVec4 color = request_status_color(take.status);
     if (take.capturing) {
+        color = take.capture_ms && !take.ending ? green_text : amber_text;
         status = take.ending ? tr("finishing") :
             take.capture_ms ? tr("listening") :
             tr("starting_microphone");

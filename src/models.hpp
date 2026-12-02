@@ -22,6 +22,7 @@ private:
     };
     static std::optional<FileIdentity> file_identity(const fs::path& file);
     std::map<fs::path, VerifiedModel> verified_;
+    fs::path folder_;
     Json catalog_;
 };
 bool matches_digest(const fs::path& path, const std::string& expected, const std::atomic<bool>& stop);

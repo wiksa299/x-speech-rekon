@@ -159,11 +159,86 @@ static void test_download_cleanup(const fs::path& engine, const fs::path& folder
     require(!fs::exists(staging) && fs::file_size(verified) == 3, "retry clears only its temporary file");
 }
 
+static void test_engine_control_recovery() {
+    std::vector<Json> sent;
+    bool reject_audio = false;
+    Broker broker([&](const Json& command) {
+        if (reject_audio && command.at("type") == "prepare_audio") return false;
+        sent.push_back(command);
+        return true;
+    }, [](const Delivery&) {});
+    const auto now = Clock::now();
+    Settings settings;
+    settings.prepare_microphone = true;
+    settings.idle_minutes = 1;
+    settings.profile = {"parakeet-tdt-0.6b-v3", "Q8_0", "revision", "/fixture"};
+    broker.set_settings(settings, now);
+    broker.engine_online(now);
+    require(sent.back().at("type") == "prepare_audio" && sent.back().at("enabled") == true,
+            "initial audio preparation sent");
+    const auto generation = sent.front().at("generation").get<uint64_t>();
+    const auto confirm = [&](uint32_t state, uint64_t confirmed, Clock::time_point at) {
+        broker.accept({{"type", "state"}, {"state", state}, {"generation", confirmed},
+                       {"compute", "Vulkan"}, {"gpu_weight_bytes", uint64_t(512)}}, at);
+    };
+    confirm(XSL_MODEL_READY, generation, now);
+    reject_audio = true;
+    settings.microphone = "previous";
+    broker.set_settings(settings, now);
+    settings.microphone = "latest";
+    settings.prepare_microphone = false;
+    broker.set_settings(settings, now);
+    reject_audio = false;
+    broker.tick(now + 100ms);
+    require(sent.size() == 3 && sent.back().at("enabled") == false && sent.back().at("microphone") == "latest",
+            "a temporary transport refusal retries only the latest settings");
+
+    const auto idle = now + 1min;
+    broker.tick(idle);
+    require(sent.back().at("type") == "unload" && !broker.service_ready() &&
+            broker.model_state() == XSL_MODEL_READY && broker.gpu_weight_bytes() == 512 &&
+            broker.actual_compute() == "Vulkan", "unload preserves the last confirmed state while pending");
+    const auto commands = sent.size();
+    broker.tick(idle + 1s);
+    confirm(XSL_MODEL_UNLOADED, generation - 1, idle + 1s);
+    require(sent.size() == commands && !broker.service_ready() && !broker.restart_due(idle + 1s),
+            "an unload in flight is sent once and ignores obsolete states");
+    confirm(XSL_MODEL_UNLOADED, generation, idle + 2s);
+    require(broker.service_ready() && broker.model_state() == XSL_MODEL_UNLOADED &&
+            broker.actual_compute().empty() && !broker.gpu_weight_bytes(),
+            "engine confirmation publishes the unloaded state");
+    confirm(XSL_MODEL_READY, generation, idle + 3s);
+    broker.tick(idle + 3s);
+    broker.accept({{"type", "inference_rejected"}, {"operation", "unload"}, {"generation", generation}}, idle + 3s);
+    auto deactivate = settings;
+    deactivate.unload = UnloadPolicy::on_deactivate;
+    broker.set_settings(deactivate, idle + 3s);
+    require(broker.service_ready() && !broker.restart_due(idle + 8s),
+            "an unload refused by the helper is obsolete after an unload policy change");
+    broker.set_settings(settings, idle + 3s);
+    const auto next_idle = idle + 63s;
+    broker.tick(next_idle);
+    require(!broker.restart_due(next_idle + 4s) && broker.restart_due(next_idle + 5s),
+            "a stuck unload triggers engine recovery");
+    broker.engine_lost(next_idle + 5s);
+    broker.engine_online(next_idle + 6s);
+    require(sent.back().at("type") == "configure" && !broker.restart_due(next_idle + 6s),
+            "a new helper uses current audio settings and clears the old deadline");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--write-preferences")
             return blocked_preferences_fixture();
         require(argc == 2, "engine path required");
+        Profile vocabulary_profile;
+        require(!vocabulary_profile.supports_vocabulary(), "an unknown model has no vocabulary capability");
+        vocabulary_profile.id = nemotron_id;
+        require(vocabulary_profile.supports_vocabulary() && !vocabulary_profile.supports_vocabulary_weight() &&
+                !vocabulary_profile.supports_vocabulary(true), "Nemotron has fixed bias after release");
+        vocabulary_profile.id = moonshine_small_id;
+        require(vocabulary_profile.supports_vocabulary() && vocabulary_profile.supports_vocabulary_weight() &&
+                !vocabulary_profile.supports_vocabulary(true), "Moonshine retains its weight capability during early decoding");
         const auto folder = fs::temp_directory_path() / ("xsl-storage-" + std::to_string(Clock::now().time_since_epoch().count()));
         require(fs::create_directory(folder), "create storage fixture directory");
         struct Cleanup {
@@ -174,6 +249,7 @@ int main(int argc, char** argv) {
         const auto models = folder / "models";
         fs::create_directory(models);
         test_download_cleanup(argv[1], models);
+        test_engine_control_recovery();
         auto now = Clock::time_point{};
         ActivityProgress microphone;
         microphone.requested_at = now;

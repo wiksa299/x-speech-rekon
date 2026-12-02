@@ -383,6 +383,7 @@ void Provider::start_test(TestSource source, std::string wav) {
     const auto now = Clock::now();
     test_text_.clear();
     test_source_ = source;
+    test_stage_ = XSL_STAGE_NONE;
     test_latency_ms_.reset();
     wav_picker_failed_ = false;
     test_level_ = 0;

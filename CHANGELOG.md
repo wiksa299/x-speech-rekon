@@ -2,13 +2,24 @@
 
 ## Unreleased
 
+- Retry the latest microphone preparation settings if the engine queue is full. Keep the confirmed model state until unloading completes, and recover if the engine stops responding.
+- Reuse Activity rendering slots and retain each request's expanded state while it remains in the history.
+- Keep progressing model downloads alive and reuse unchanged Fluid model verifications across scans.
+- Reapply the bundled transcribe.cpp patches when either patch changes and verify the content of the English reference transcription in the real-model test.
+- Use macOS system fonts for Chinese, Japanese and Korean text.
+
 - Give Microphone its own tab with the guided input check, playback, monitoring and in-flight indicator settings.
 - Align the model and engine selectors, and show setting help on the label.
+- Apply the shared interface spacing and checkbox sizes across settings, and distinguish pending requests from errors in Activity.
 - Use expandable activity cards with a transcript preview and separate recognition and timing details.
+- Match the Activity card spacing and subscriber button to the mockup, and wrap the test summary in Diagnostics.
 - Apply the CPU thread setting from the next transcription without restarting the engine or reloading a loaded model.
-- Show a green or red button for the saved engine state, with a separate suspend control.
-- Use numbered decoding path buttons and place lexical bias, weight and reset on one row when space permits. Show early decoding for streaming models.
+- Show a red **Disable engine** or green **Enable engine** action, with a separate suspend control.
+- Put the lexical bias dropdown and weight controls in two equal columns below the decoding paths. Keep the reset button beside the slider and stack the settings when space is limited. Show early decoding for streaming models.
 - Display resident RAM and GPU memory with the value beside its label. Keep the resource class in model descriptions and show live memory readings in Engine and Diagnostics.
+- Use a native-size transcript font, align activity details to the left, and make settings checkboxes compact.
+- Refresh the memory readings after model state changes and successful transcriptions.
+- Show which stage timed out in Test and use the available CJK fallback fonts for transcripts.
 
 ## 0.1.0-beta.3
 

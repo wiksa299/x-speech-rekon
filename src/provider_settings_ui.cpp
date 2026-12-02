@@ -34,21 +34,6 @@ bool next_action_button(const char* label) {
     return ImGui::Button(label);
 }
 
-bool reset_weight_button() {
-    const float size = ImGui::GetFrameHeight();
-    ImGui::PushStyleColor(ImGuiCol_Button, {0, 0, 0, 0});
-    const bool reset = ImGui::Button("##reset-vocabulary-weight", {size, size});
-    ImGui::PopStyleColor();
-    const auto min = ImGui::GetItemRectMin();
-    const ImVec2 center{min.x + size / 2, min.y + size / 2};
-    const auto color = ImGui::GetColorU32(ImGuiCol_TextDisabled);
-    auto* draw = ImGui::GetWindowDrawList();
-    draw->PathArcToFast(center, 5, 7, 17);
-    draw->PathStroke(color, ImDrawFlags_None, 1.5f);
-    draw->AddLine({center.x - 4.5f, center.y - 5.5f}, {center.x - 4.5f, center.y - 2.5f}, color, 1.5f);
-    draw->AddLine({center.x - 4.5f, center.y - 2.5f}, {center.x - 1.5f, center.y - 2.5f}, color, 1.5f);
-    return reset;
-}
 } // namespace
 
 const Json* Provider::selected_entry() const {
@@ -75,7 +60,8 @@ void Provider::draw_model_heading() {
         status_heading(window_, tr("models"), tr("loading_model"), amber_text);
     } else {
         const auto* label = state == XSL_MODEL_UNLOADED ? tr("unloaded") : tr("model_unavailable");
-        status_heading(window_, tr("models"), label, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        const auto color = model_error_ ? red_text : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+        status_heading(window_, tr("models"), label, color);
     }
 }
 
@@ -93,21 +79,20 @@ bool Provider::draw_engine_settings() {
     const bool busy = engine_controls_busy();
     const bool wide = ImGui::GetContentRegionAvail().x >= paired_fields_min_width;
     const auto color = !enabled || suspended ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled) :
-        engine_failure_ ? ImVec4{0.93f, 0.58f, 0.59f, 1.f} : ready ? green_text : amber_text;
+        engine_failure_ ? red_text : ready ? green_text : amber_text;
     std::string status = engine_state_label();
     if (ready) status += " · transcribe.cpp";
     status_heading(window_, tr("engine"), status.c_str(), color);
     if (enabled && engine_failure_) ImGui::TextWrapped("%s", tr(engine_failure_));
 
     ImGui::BeginDisabled(busy);
-    ImGui::PushStyleColor(ImGuiCol_Button, enabled ? ImVec4{.17f, .36f, .25f, 1} : ImVec4{.42f, .20f, .22f, 1});
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, enabled ? ImVec4{.22f, .43f, .31f, 1} : ImVec4{.51f, .26f, .28f, 1});
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, enabled ? ImVec4{.25f, .48f, .34f, 1} : ImVec4{.58f, .30f, .32f, 1});
-    const auto toggle = std::string(tr(enabled ? "engine_enabled" : "engine_disabled")) + "###engine-enabled";
+    ImGui::PushStyleColor(ImGuiCol_Button, enabled ? ImVec4{.42f, .20f, .22f, 1} : ImVec4{.17f, .36f, .25f, 1});
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, enabled ? ImVec4{.51f, .26f, .28f, 1} : ImVec4{.22f, .43f, .31f, 1});
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, enabled ? ImVec4{.58f, .30f, .32f, 1} : ImVec4{.25f, .48f, .34f, 1});
+    const auto toggle = std::string(tr(enabled ? "disable_engine" : "enable_engine")) + "###engine-enabled";
     if (ImGui::Button(toggle.c_str()))
         change_engine_mode(enabled ? EngineMode::disabled : EngineMode::enabled);
     ImGui::PopStyleColor(3);
-    ImGui::SetItemTooltip("%s", tr(enabled ? "disable_engine" : "enable_engine"));
     ImGui::BeginDisabled(!enabled);
     if (next_action_button(ui_label(suspended ? "resume_engine" : "suspend_engine")))
         change_engine_mode(suspended ? EngineMode::enabled : EngineMode::suspended);
@@ -121,23 +106,18 @@ bool Provider::draw_engine_settings() {
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!ready || busy);
     const bool show_threads = preferences_settings_.compute == "cpu";
-    const bool columns = show_threads && wide &&
-        ImGui::BeginTable("engine-compute", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
+    const bool columns = show_threads && begin_paired_fields("engine-compute");
     if (columns) ImGui::TableNextColumn();
-    ImGui::TextUnformatted(tr("compute_device"));
+    settings_label("compute_device");
     if (columns) {
         ImGui::TableNextColumn();
-        ImGui::TextUnformatted(tr("cpu_threads"));
-        setting_tooltip("cpu_threads_next_transcription");
+        settings_label("cpu_threads", "cpu_threads_next_transcription");
         ImGui::TableNextColumn();
     }
     bool changed = draw_compute();
     if (show_threads) {
         if (columns) ImGui::TableNextColumn();
-        else {
-            ImGui::TextUnformatted(tr("cpu_threads"));
-            setting_tooltip("cpu_threads_next_transcription");
-        }
+        else settings_label("cpu_threads", "cpu_threads_next_transcription");
         char available[96];
         std::snprintf(available, sizeof(available), tr("cpu_threads_available"), unsigned(available_cpu_threads_));
         const float room = ImGui::GetContentRegionAvail().x;
@@ -161,7 +141,7 @@ bool Provider::draw_engine_settings() {
         }
         ImGui::TextDisabled("%s", available);
     }
-    if (columns) ImGui::EndTable();
+    if (columns) end_paired_fields();
     ImGui::EndDisabled();
 
     const auto& actual = broker_.actual_compute();
@@ -207,7 +187,7 @@ void Provider::draw_settings() {
     ImGui::EndChild();
     if (changed) commit_settings();
     if (ImGui::BeginChild("interface-settings", {}, settings_panel_flags)) {
-        window_.section_heading(tr("interface_language"));
+        window_.section_heading(tr("interface_language"), true);
         auto& locale = interface_locale();
         const auto& current = locale.preference();
         const char* preview = current == "auto" ? tr("follow_xplane") : locale.languages().at(current).c_str();
@@ -235,14 +215,12 @@ void Provider::draw_settings() {
 bool Provider::draw_models() {
     draw_model_heading();
     ImGui::BeginDisabled(!broker_.ready() || identify_ticket_);
-    const bool paired = ImGui::GetContentRegionAvail().x >= paired_fields_min_width &&
-        ImGui::BeginTable("model-selection", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX);
+    const bool paired = begin_paired_fields("model-selection");
     if (paired) ImGui::TableNextColumn();
-    ImGui::TextUnformatted(tr("model"));
+    settings_label("model");
     if (paired) {
         ImGui::TableNextColumn();
-        ImGui::TextUnformatted(tr("quantization"));
-        setting_tooltip("quantization_tooltip");
+        settings_label("quantization", "quantization_tooltip");
         ImGui::TableNextColumn();
     }
     ImGui::SetNextItemWidth(-1);
@@ -259,10 +237,7 @@ bool Provider::draw_models() {
         ImGui::EndCombo();
     }
     if (paired) ImGui::TableNextColumn();
-    else {
-        ImGui::TextUnformatted(tr("quantization"));
-        setting_tooltip("quantization_tooltip");
-    }
+    else settings_label("quantization", "quantization_tooltip");
     const auto quantizations = selected_id_ == fluid_mini_id ? std::vector<const char*>{"Q2_K/Q4_K"} :
         std::vector<const char*>{"Q4_K_M", "Q6_K", "Q8_0"};
     for (const char* quant : quantizations) {
@@ -280,7 +255,7 @@ bool Provider::draw_models() {
         if (selected) ImGui::PopStyleColor();
         if (quant != quantizations.back()) ImGui::SameLine();
     }
-    if (paired) ImGui::EndTable();
+    if (paired) end_paired_fields();
     ImGui::EndDisabled();
     if (const auto* model = find_model_info(selected_id_)) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -326,7 +301,7 @@ bool Provider::draw_models() {
         ImGui::BeginDisabled(!broker_.ready() || download_ticket_ || browse_ticket_ || folder_change_);
         if (ImGui::Button(ui_label("download"))) {
             if (file_request(download_ticket_, {{"type", "download"}, {"path", folder_.u8string()}, {"entry", *artifact}},
-                             30min)) {
+                             download_inactivity_limit)) {
                 download_total_ = artifact->at("bytes").get<uint64_t>();
                 downloaded_ = 0;
                 download_state_.clear();
@@ -355,7 +330,7 @@ bool Provider::draw_models() {
 }
 
 void Provider::draw_models_folder() {
-    window_.section_heading(tr("models_folder"));
+    window_.section_heading(tr("models_folder"), true);
     const auto active_path = folder_.u8string();
     const bool unavailable = !broker_.ready() || browse_ticket_ || wav_ticket_ || scan_ticket_ || identify_ticket_;
     const bool downloading = bool(download_ticket_);
@@ -417,7 +392,7 @@ bool Provider::draw_recognition_settings() {
         const char* languages[] = {ui_label("auto"), "English", "Français", "Español"};
         int index = 0;
         for (int i = 1; i < 4; ++i) if (preferences_settings_.language == ids[i]) index = i;
-        ImGui::TextUnformatted(tr("recognition_language"));
+        settings_label("recognition_language");
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##recognition-language", &index, languages, 4)) {
             preferences_settings_.language = ids[index];
@@ -425,18 +400,13 @@ bool Provider::draw_recognition_settings() {
         }
     }
     bool early = active.streaming() && preferences_settings_.early;
-    if (active.streaming() && ImGui::Checkbox(ui_label("early_decoding"), &early)) {
+    if (active.streaming() && settings_checkbox("early_decoding", &early)) {
         preferences_settings_.early = early;
         changed = true;
     }
     if (active.supports_beam()) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(tr("decoding_paths"));
-        setting_tooltip("decoding_paths_hint");
+        settings_label("decoding_paths", "decoding_paths_hint");
         const auto button_width = ImGui::GetFrameHeight() + 6.f;
-        const auto spacing = ImGui::GetStyle().ItemSpacing.x;
-        const auto right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-        if (ImGui::GetItemRectMax().x + XSL_MAX_CANDIDATES * (spacing + button_width) <= right) ImGui::SameLine();
         for (int paths = 1; paths <= int(XSL_MAX_CANDIDATES); ++paths) {
             const bool selected = preferences_settings_.beam_width == paths;
             if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
@@ -450,34 +420,45 @@ bool Provider::draw_recognition_settings() {
     }
     if (active.supports_vocabulary()) {
         bool enabled = preferences_settings_.vocabulary_enabled.value_or(!active.moonshine_small());
+        const bool has_weight = active.supports_vocabulary_weight();
+        const auto& style = ImGui::GetStyle();
+        const auto spacing = style.ItemSpacing.x;
+        const auto room = ImGui::GetContentRegionAvail().x;
+        const auto column_width = (room - spacing) * .5f;
+        const auto* reset = has_weight ? ui_label("restore_default_weight") : nullptr;
+        const float button_width = reset ? ImGui::CalcTextSize(reset, nullptr, true).x + 2 * style.FramePadding.x : 0.f;
+        constexpr float min_slider_width = 88.f;
+        const bool columns = has_weight && room >= paired_fields_min_width &&
+            column_width >= min_slider_width + button_width + spacing &&
+            column_width >= ImGui::CalcTextSize(tr("vocabulary_bias")).x;
+        const auto mode_width = has_weight ? room : std::min(120.f, room);
+        const char* modes[] = {tr("vocabulary_bias_enabled"), tr("vocabulary_bias_disabled")};
+        int mode = enabled && !early ? 0 : 1;
         ImGui::BeginDisabled(early);
-        bool shown = enabled && !early;
-        if (checkbox_with_help("vocabulary_bias", &shown, "vocabulary_bias_help")) {
-            preferences_settings_.vocabulary_enabled = enabled = shown;
+        ImGui::BeginGroup();
+        settings_label("vocabulary_bias", "vocabulary_bias_help");
+        ImGui::SetNextItemWidth(columns ? column_width : mode_width);
+        if (ImGui::Combo("##vocabulary-bias", &mode, modes, IM_ARRAYSIZE(modes))) {
+            preferences_settings_.vocabulary_enabled = enabled = mode == 0;
             changed = true;
         }
-        if (active.supports_vocabulary_weight()) {
+        ImGui::EndGroup();
+        if (has_weight) {
+            if (columns) ImGui::SameLine();
+            ImGui::BeginGroup();
             ImGui::BeginDisabled(!enabled);
-            const auto* label = tr("vocabulary_weight");
-            const float spacing = ImGui::GetStyle().ItemSpacing.x;
-            const float button_width = ImGui::GetFrameHeight();
-            const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-            if (ImGui::GetItemRectMax().x + ImGui::CalcTextSize(label).x + 3 * spacing + button_width + 120 <= right)
-                ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(label);
-            setting_tooltip("vocabulary_weight_help");
-            ImGui::SameLine();
+            settings_label("vocabulary_weight", "vocabulary_weight_help");
             float weight = preferences_settings_.vocabulary_weight < 0.0f ? (active.moonshine_small() ? 2.0f : 3.0f) :
                 preferences_settings_.vocabulary_weight;
-            ImGui::SetNextItemWidth(-(button_width + spacing));
+            const auto reserved = button_width + spacing;
+            ImGui::SetNextItemWidth(columns ? column_width - reserved : -reserved);
             if (ImGui::SliderFloat("##vocabulary-weight", &weight, 0.0f, 4.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
                 preferences_settings_.vocabulary_weight = weight;
                 changed = true;
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(preferences_settings_.vocabulary_weight < 0.0f);
-            if (reset_weight_button()) {
+            if (ImGui::Button(reset)) {
                 preferences_settings_.vocabulary_weight = -1.0f;
                 changed = true;
             }
@@ -485,13 +466,14 @@ bool Provider::draw_recognition_settings() {
                 ImGui::SetTooltip("%s", tr("reset_vocabulary_weight"));
             ImGui::EndDisabled();
             ImGui::EndDisabled();
+            ImGui::EndGroup();
         }
         ImGui::EndDisabled();
-    }
-    if (early) {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%s", tr("vocabulary_requires_decoding_after_release"));
-        ImGui::PopStyleColor();
+        if (early) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", tr("vocabulary_requires_decoding_after_release"));
+            ImGui::PopStyleColor();
+        }
     }
 
     ImGui::EndDisabled();
@@ -537,27 +519,25 @@ bool Provider::draw_model_memory() {
         ui_label("on_deactivation"),
         ui_label("after_inactivity")
     };
-    const float room = ImGui::GetContentRegionAvail().x;
-    const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const bool two_columns = room >= paired_fields_min_width;
-    const float combo_width = (room - gap) / 2;
-    const float second_column = ImGui::GetCursorPosX() + combo_width + gap;
-    const char* unload_label = tr("unload_model");
-    ImGui::TextUnformatted(tr("load_model"));
+    const bool two_columns = begin_paired_fields("model-memory");
+    if (two_columns) ImGui::TableNextColumn();
+    settings_label("load_model");
     if (two_columns) {
-        ImGui::SameLine(second_column);
-        ImGui::TextUnformatted(unload_label);
+        ImGui::TableNextColumn();
+        settings_label("unload_model");
+        ImGui::TableNextColumn();
     }
-    ImGui::SetNextItemWidth(two_columns ? combo_width : -1);
+    ImGui::SetNextItemWidth(-1);
     changed |= ImGui::Combo("##load", &load, loads, 2);
-    if (two_columns) ImGui::SameLine(second_column);
-    else ImGui::TextUnformatted(unload_label);
+    if (two_columns) ImGui::TableNextColumn();
+    else settings_label("unload_model");
     ImGui::SetNextItemWidth(-1);
     changed |= ImGui::Combo("##unload", &unload, unloads, 3);
+    if (two_columns) end_paired_fields();
     preferences_settings_.load = static_cast<LoadPolicy>(load);
     preferences_settings_.unload = static_cast<UnloadPolicy>(unload);
     if (preferences_settings_.unload == UnloadPolicy::after_idle) {
-        ImGui::TextUnformatted(tr("idle_time_min"));
+        settings_label("idle_time_min");
         ImGui::SetNextItemWidth(-1);
         ImGui::SliderInt("##idle-minutes", &idle_minutes_draft_, 1, 60);
         if (ImGui::IsItemDeactivatedAfterEdit() && preferences_settings_.idle_minutes != idle_minutes_draft_) {

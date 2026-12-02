@@ -101,6 +101,7 @@ bool Broker::preload_timed_out(Clock::time_point now) const {
 
 bool Broker::restart_due(Clock::time_point now) const {
     return (draining_session_ && now >= drain_deadline_) ||
+           (unload_deadline_ && now >= *unload_deadline_) ||
            (ready_ && configuration_ != Configuration::confirmed && now >= configure_deadline_);
 }
 
@@ -296,10 +297,7 @@ void Broker::abort_session(uint32_t status, uint32_t stage, Clock::time_point no
 void Broker::unload(Clock::time_point now) {
     if (send_({{"type", "unload"}, {"generation", generation_}})) {
         unload_retry_.reset();
-        gpu_weight_bytes_ = 0;
-        actual_compute_.clear();
-        cpu_fallback_ = false;
-        model_state_ = XSL_MODEL_UNLOADED;
+        if (!unload_deadline_) unload_deadline_ = now + 5s;
     } else {
         unload_retry_ = now + 100ms;
     }
@@ -357,11 +355,19 @@ void Broker::accept(InferenceEvent event, const Json& payload, Clock::time_point
             configure_retry_ = now + 100ms;
         }
     } else if (event.kind == Kind::unload_rejected) {
-        unload_retry_ = now + 100ms;
+        if (unload_deadline_) {
+            if (settings_.unload == UnloadPolicy::on_deactivate) unload_deadline_.reset();
+            else unload_retry_ = now + 100ms;
+        }
     } else if (event.kind == Kind::state) {
         if (configuration_ != Configuration::confirmed && now >= configure_deadline_) return;
         configure_retry_.reset();
         const auto state = event.code;
+        if (unload_deadline_ && (state == XSL_MODEL_UNLOADED || state == XSL_MODEL_MISSING)) {
+            if (now >= *unload_deadline_) return;
+            unload_deadline_.reset();
+            unload_retry_.reset();
+        }
         if (state == XSL_MODEL_LOADING) {
             if (configuration_ == Configuration::awaiting_state) {
                 configuration_ = Configuration::preloading;
@@ -377,6 +383,9 @@ void Broker::accept(InferenceEvent event, const Json& payload, Clock::time_point
             cpu_fallback_ = payload.value("cpu_fallback", false);
             last_good_ = settings_.profile;
             if (std::exchange(rollback_pending_, false)) rollback_confirmed_ = true;
+        } else {
+            actual_compute_.clear();
+            cpu_fallback_ = false;
         }
         if (model_state_ == XSL_MODEL_MISSING && !active_) {
             rollback_pending_ = false;
@@ -416,11 +425,12 @@ void Broker::expire_session(Clock::time_point now) {
 void Broker::tick(Clock::time_point now) {
     expire_session(now);
     if (!ready_ || active_ || draining_session_ || restart_due(now)) return;
+    if (audio_retry_ && now >= *audio_retry_) configure_audio(now);
     if (configure_retry_) {
         if (now >= *configure_retry_) send_configuration(now);
         return;
     }
-    if (unload_retry_ ? now >= *unload_retry_ : model_state_ == XSL_MODEL_READY &&
+    if (unload_retry_ ? now >= *unload_retry_ : !unload_deadline_ && model_state_ == XSL_MODEL_READY &&
         settings_.unload == UnloadPolicy::after_idle &&
         now - last_use_ >= std::chrono::minutes(settings_.idle_minutes)) unload(now);
 }
@@ -448,6 +458,7 @@ void Broker::configure(Clock::time_point now) {
         load ? XSL_MODEL_LOADING : XSL_MODEL_UNLOADED;
     configure_retry_.reset();
     unload_retry_.reset();
+    unload_deadline_.reset();
     if (ready_) send_configuration(now);
 }
 
@@ -479,7 +490,10 @@ void Broker::set_settings(Settings settings, Clock::time_point now, bool reident
     const bool model_changed = settings_.profile.id != settings.profile.id || settings_.profile.path != settings.profile.path ||
         settings_.profile.sha256 != settings.profile.sha256 || settings_.compute != settings.compute ||
         settings_.load != settings.load;
-    if (settings_.unload != settings.unload) unload_retry_.reset();
+    if (settings_.unload != settings.unload && unload_retry_) {
+        unload_retry_.reset();
+        unload_deadline_.reset();
+    }
     settings_ = std::move(settings);
     last_use_ = now;
     if (model_changed || reidentify) {
@@ -487,13 +501,15 @@ void Broker::set_settings(Settings settings, Clock::time_point now, bool reident
         rollback_pending_ = rollback_confirmed_ = false;
         configure(now);
     }
-    if (audio_changed && ready_) configure_audio();
+    if (audio_changed && ready_) configure_audio(now);
 }
 
-void Broker::configure_audio() {
-    send_({{"type", "prepare_audio"}, {"enabled", settings_.prepare_microphone},
-           {"microphone", settings_.microphone}, {"sidetone", settings_.sidetone && settings_.monitor_gain_percent != 0},
-           {"low_latency_monitoring", settings_.low_latency_monitoring}});
+void Broker::configure_audio(Clock::time_point now) {
+    if (send_({{"type", "prepare_audio"}, {"enabled", settings_.prepare_microphone},
+               {"microphone", settings_.microphone}, {"sidetone", settings_.sidetone && settings_.monitor_gain_percent != 0},
+               {"low_latency_monitoring", settings_.low_latency_monitoring}}))
+        audio_retry_.reset();
+    else audio_retry_ = now + 100ms;
 }
 
 void Broker::engine_online(Clock::time_point now) {
@@ -501,7 +517,7 @@ void Broker::engine_online(Clock::time_point now) {
     engine_unavailable_ = XSL_ENGINE_RESTARTING;
     draining_session_ = 0;
     configure(now);
-    if (settings_.prepare_microphone) configure_audio();
+    if (settings_.prepare_microphone) configure_audio(now);
 }
 
 void Broker::engine_lost(Clock::time_point now, uint32_t unavailable) {
@@ -512,7 +528,9 @@ void Broker::engine_lost(Clock::time_point now, uint32_t unavailable) {
     cpu_fallback_ = false;
     draining_session_ = 0;
     configure_retry_.reset();
+    audio_retry_.reset();
     unload_retry_.reset();
+    unload_deadline_.reset();
     model_state_ = settings_.profile.available() ? XSL_MODEL_UNLOADED : XSL_MODEL_MISSING;
     finish(XSL_ENGINE_LOST, XSL_STAGE_NONE, {}, now);
 }

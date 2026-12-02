@@ -26,13 +26,24 @@ constexpr ImWchar base_glyphs[] = {0x0020, 0x052f, 0x2000, 0x206f, 0};
 namespace fs = std::filesystem;
 using FontFace = std::pair<fs::path, int>;
 
-std::vector<FontFace> input_font_candidates(bool hangul) {
+enum class InputScript { han, hangul, kana };
+
+std::vector<FontFace> input_font_candidates(InputScript script) {
+    const bool hangul = script == InputScript::hangul;
 #ifdef _WIN32
     const auto* windows = _wgetenv(L"WINDIR");
     const fs::path fonts = (windows ? fs::path(windows) : fs::path(L"C:/Windows")) / "Fonts";
     if (hangul) return {{fonts / "malgun.ttf", 0}, {fonts / "gulim.ttc", 0}};
     return {{fonts / "meiryo.ttc", 0}, {fonts / "msgothic.ttc", 0},
             {fonts / "msyh.ttc", 0}, {fonts / "simsun.ttc", 0}};
+#elif defined(__APPLE__)
+    const fs::path fonts = "/System/Library/Fonts";
+    if (hangul) return {{fonts / "AppleSDGothicNeo.ttc", 0},
+                        {fonts / "Supplemental/AppleGothic.ttf", 0}};
+    if (script == InputScript::kana) return {{fonts / "ヒラギノ角ゴシック W3.ttc", 0},
+                                             {fonts / "ヒラギノ丸ゴ ProN W4.ttc", 0}};
+    return {{fonts / "PingFang.ttc", 0}, {fonts / "Supplemental/Songti.ttc", 0},
+            {fonts / "Hiragino Sans GB.ttc", 0}, {fonts / "ヒラギノ角ゴシック W3.ttc", 0}};
 #else
     const int face = hangul ? 1 : 0;
     std::vector<FontFace> fonts{
@@ -56,7 +67,7 @@ private:
 }
 
 void push_settings_style() {
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12, 12});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12, 14});
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {10, 6});
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6);
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 6);
@@ -109,7 +120,7 @@ Window::Window(std::function<void()> draw, int width, int height, const std::fil
         }
         build_fonts();
         auto& style = ImGui::GetStyle();
-        style.WindowPadding = {16, 14};
+        style.WindowPadding = {16, 16};
         style.FramePadding = {9, 5};
         style.ItemSpacing = {9, 8};
         style.CellPadding = {10, 6};
@@ -167,15 +178,22 @@ void Window::build_fonts() {
         }
         return atlas.AddFontDefault(&config);
     };
+    const auto merge_input_fonts = [&](float size) {
+        for (const auto& input : input_fonts_) {
+            if (input.font.first.empty() || input.ranges.empty()) continue;
+            ImFontConfig config;
+            config.MergeMode = true;
+            config.FontNo = input.font.second;
+            atlas.AddFontFromFileTTF(input.font.first.u8string().c_str(), size, &config, input.ranges.Data);
+        }
+    };
     add_font(16);
-    for (const auto& input : input_fonts_) {
-        if (input.font.first.empty() || input.ranges.empty()) continue;
-        ImFontConfig config;
-        config.MergeMode = true;
-        config.FontNo = input.font.second;
-        atlas.AddFontFromFileTTF(input.font.first.u8string().c_str(), 16, &config, input.ranges.Data);
+    merge_input_fonts(16);
+    if (section_headings_) {
+        heading_font_ = add_font(18);
+        transcript_font_ = add_font(19);
+        merge_input_fonts(19);
     }
-    if (section_headings_) heading_font_ = add_font(18);
 }
 
 void Window::include_glyphs(std::string_view text) {
@@ -191,7 +209,14 @@ void Window::include_glyphs(std::string_view text) {
             (codepoint >= 0xf900 && codepoint <= 0xfaff) || (codepoint >= 0xff00 && codepoint <= 0xffef) ||
             (codepoint >= 0x20000 && codepoint <= 0x323af);
         if (!hangul && !east_asian) continue;
-        auto& input = input_fonts_[hangul ? 1 : 0];
+        auto script = hangul ? InputScript::hangul : InputScript::han;
+#ifdef __APPLE__
+        if (!hangul && ((codepoint >= 0x3040 && codepoint <= 0x30ff) ||
+                        (codepoint >= 0x31f0 && codepoint <= 0x31ff) ||
+                        (codepoint >= 0xff65 && codepoint <= 0xff9f)))
+            script = InputScript::kana;
+#endif
+        auto& input = input_fonts_[static_cast<std::size_t>(script)];
         if (input.glyphs.size() < max_input_glyphs && input.glyphs.insert(codepoint).second)
             input_fonts_dirty_ = true;
     }
@@ -205,7 +230,7 @@ void Window::update_input_fonts() {
         auto& input = input_fonts_[index];
         if (input.glyphs.empty()) continue;
         if (input.font.first.empty()) {
-            for (const auto& candidate : input_font_candidates(index == 1)) {
+            for (const auto& candidate : input_font_candidates(static_cast<InputScript>(index))) {
                 std::error_code error;
                 if (!fs::is_regular_file(candidate.first, error)) continue;
                 input.font = candidate;
@@ -334,11 +359,20 @@ void Window::set_padding(ImVec2 padding) {
     ImGui::GetStyle().WindowPadding = padding;
 }
 
-void Window::section_heading(const char* text) const {
+void Window::section_heading(const char* text, bool field_label) const {
+    if (field_label)
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, control_label_gap});
     ImGui::PushFont(heading_font_);
     ImGui::PushStyleColor(ImGuiCol_Text, {0.50f, 0.74f, 1.0f, 1.0f});
     ImGui::TextWrapped("%s", text);
     ImGui::PopStyleColor();
+    ImGui::PopFont();
+    if (field_label) ImGui::PopStyleVar();
+}
+
+void Window::transcript(const char* text) const {
+    ImGui::PushFont(transcript_font_);
+    ImGui::TextWrapped("%s", text);
     ImGui::PopFont();
 }
 

@@ -49,7 +49,7 @@ void Provider::draw_tests() {
     } else if (test_pending_) {
         ImGui::TextUnformatted(tr("test_transcribing"));
     } else if (!test_text_.empty()) {
-        emphasized_text(test_text_.c_str());
+        window_.transcript(test_text_.c_str());
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         if (test_latency_ms_) {
             char duration[96]{};
@@ -60,7 +60,9 @@ void Provider::draw_tests() {
         }
         ImGui::PopStyleColor();
     } else if (test_status_ != XSL_OK) {
-        ImGui::TextWrapped("%s", activity_status(test_status_, XSL_STAGE_NONE, test_source_));
+        ImGui::PushStyleColor(ImGuiCol_Text, request_status_color(test_status_));
+        ImGui::TextWrapped("%s", activity_status(test_status_, test_stage_, test_source_));
+        ImGui::PopStyleColor();
     } else if (unavailable && engine_ready) {
         ImGui::TextWrapped("%s", tr("test_requires_model"));
     } else if (engine_ready) {

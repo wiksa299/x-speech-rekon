@@ -18,6 +18,7 @@ namespace xsl {
 
 
 inline constexpr ImGuiChildFlags settings_panel_flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
+inline constexpr float control_label_gap = 8.f;
 void push_settings_style();
 void pop_settings_style();
 
@@ -42,7 +43,8 @@ public:
     void set_border_opacity(float opacity);
     void set_padding(ImVec2 padding);
     void set_scroll_enabled(bool enabled) { scroll_enabled_ = enabled; }
-    void section_heading(const char* text) const;
+    void section_heading(const char* text, bool field_label = false) const;
+    void transcript(const char* text) const;
     void include_glyphs(std::string_view text);
     void edit_text(const char* label, const char* hint, std::string& value);
     void set_font_scale(float scale) { font_scale_ = scale; }
@@ -74,11 +76,12 @@ private:
     std::function<void()> draw_content_;
     std::filesystem::path base_font_, fallback_font_;
     bool section_headings_;
-    std::array<InputFont, 2> input_fonts_;
+    std::array<InputFont, 3> input_fonts_;
     bool input_fonts_dirty_ = false;
     XPLMWindowID window_ = nullptr;
     ImGuiContext* imgui_ = nullptr;
     ImFont* heading_font_ = nullptr;
+    ImFont* transcript_font_ = nullptr;
     std::shared_future<bool> clipboard_copy_;
     std::future<std::optional<std::string>> clipboard_read_;
     std::optional<std::string> paste_text_;

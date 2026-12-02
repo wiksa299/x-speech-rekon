@@ -63,26 +63,14 @@ endif()
 FetchContent_Declare(transcribe
     URL https://codeload.github.com/handy-computer/transcribe.cpp/tar.gz/af4ea6d44ebf23ab6b70b6d698b8bb50d2ec3982
     URL_HASH SHA256=c68eb505aaaddb16fc14ed25e52e029664322a5fa56167422f3aea3f8e057c8c
+    SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/transcribe-upstream-src"
     SOURCE_SUBDIR xsl-populate-only)
 FetchContent_Declare(json URL https://codeload.github.com/nlohmann/json/tar.gz/55f93686c01528224f448c19128836e7df245f72)
 FetchContent_Declare(miniaudio URL https://codeload.github.com/mackron/miniaudio/tar.gz/877ea4a7c2601c7b0f2a44e83dfac42e6470fea6 SOURCE_SUBDIR xsl-header-only)
 FetchContent_MakeAvailable(transcribe json miniaudio)
-# Configure the library after pruning, even when a build reuses populated sources.
-# Keep a caller-supplied checkout intact.
-if(FETCHCONTENT_SOURCE_DIR_TRANSCRIBE)
-    set(transcribe_local "${CMAKE_CURRENT_BINARY_DIR}/transcribe-local-src")
-    file(COPY "${transcribe_SOURCE_DIR}/" DESTINATION "${transcribe_local}" PATTERN ".git" EXCLUDE PATTERN "build" EXCLUDE)
-    if(NOT EXISTS "${transcribe_SOURCE_DIR}/include/transcribe/listen.h")
-        # These files are added by the patch and do not exist in the copied source.
-        file(REMOVE "${transcribe_local}/include/transcribe/listen.h"
-                    "${transcribe_local}/src/transcribe-listen-decode.h")
-    endif()
-    set(transcribe_SOURCE_DIR "${transcribe_local}")
-endif()
 include(cmake/ApplyTranscribeListen.cmake)
-xsl_apply_transcribe_listen("${transcribe_SOURCE_DIR}")
-include(cmake/PruneTranscribe.cmake)
-xsl_prune_transcribe("${transcribe_SOURCE_DIR}")
+xsl_prepare_transcribe("${transcribe_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/transcribe-local-src")
+set(transcribe_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/transcribe-local-src")
 add_subdirectory("${transcribe_SOURCE_DIR}" "${transcribe_BINARY_DIR}")
 # The pinned upstream build uses CMAKE_SOURCE_DIR for this public include.
 target_include_directories(transcribe PUBLIC "${transcribe_SOURCE_DIR}/include")
@@ -287,7 +275,8 @@ if(BUILD_TESTING)
     if(XSL_TEST_MODELS)
         add_test(NAME real-models COMMAND xsl-check --engine $<TARGET_FILE:xsl-engine>
             --catalog "${PROJECT_SOURCE_DIR}/assets/catalog.json"
-            --models "${XSL_TEST_MODELS}" --verify-files --wav "${PROJECT_SOURCE_DIR}/assets/test-en.wav")
+            --models "${XSL_TEST_MODELS}" --verify-files --wav "${PROJECT_SOURCE_DIR}/assets/test-en.wav"
+            --expect-reference)
         set_tests_properties(real-models PROPERTIES TIMEOUT 300 LABELS real-models)
     endif()
 endif()

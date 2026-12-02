@@ -349,7 +349,9 @@ static Json identify_candidate(Json model, const fs::path& path, const Json& cat
 
 Json ModelScan::scan(const fs::path& folder, const Json& catalog, const std::atomic<bool>& stop,
                      bool require_directory, bool* truncated) {
-    verified_.clear();
+    auto previous = std::exchange(verified_, {});
+    if (folder != folder_ || catalog != catalog_) previous.clear();
+    folder_ = folder;
     catalog_ = catalog;
     Json compatible = Json::array(), issues = Json::array();
     if (require_directory && !folder.is_absolute()) throw std::invalid_argument("Expected an absolute folder path");
@@ -375,9 +377,16 @@ Json ModelScan::scan(const fs::path& folder, const Json& catalog, const std::ato
         if (model.value("state", "") == "candidate" &&
             Profile{model.at("id"), {}, {}, {}, {}}.fluid()) {
             const auto before = file_identity(it->path());
-            auto verified = identify_candidate(model, it->path(), catalog, stop);
+            const auto cached = previous.find(it->path());
+            auto verified = before && cached != previous.end() && cached->second.identity == *before ?
+                std::move(cached->second.profile) : identify_candidate(model, it->path(), catalog, stop);
             if (verified.is_object()) {
-                if (before && compatible.size() < 64 && before == file_identity(it->path()))
+                const auto after = file_identity(it->path());
+                if (before && before != after) {
+                    // Skip the changing file until the next scan.
+                    continue;
+                }
+                if (before && compatible.size() < 64)
                     verified_.emplace(it->path(), VerifiedModel{*before, verified});
                 model = std::move(verified);
                 model["state"] = "verified";

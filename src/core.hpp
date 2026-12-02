@@ -92,20 +92,24 @@ inline constexpr char moonshine_small_id[] = "moonshine-streaming-small";
 inline constexpr char fluid_mini_id[] = "fluid-speech-mini";
 inline constexpr char fluid_pro_id[] = "fluid-speech-pro";
 
+enum class VocabularyBias { unsupported, fixed_weight, adjustable_weight };
+
 struct ModelInfo {
     const char* id;
     const char* label;
     const char* description_key;
-    bool beam, vocabulary_weight, streaming, english_only;
+    bool beam;
+    VocabularyBias vocabulary_bias;
+    bool streaming, english_only;
 };
 
 inline constexpr ModelInfo model_options[] = {
-    {parakeet_v3_id, "Parakeet v3", "model_description_parakeet_v3", true, true, false, false},
-    {parakeet_v2_id, "Parakeet v2", "model_description_parakeet_v2", true, true, false, true},
-    {nemotron_id, "Nemotron 3.5 Streaming", "model_description_nemotron", false, false, true, false},
-    {moonshine_small_id, "Moonshine Small", "model_description_moonshine_small", false, true, true, true},
-    {fluid_mini_id, "Fluid Speech Mini", "model_description_fluid_mini", true, true, false, true},
-    {fluid_pro_id, "Fluid Speech Pro", "model_description_fluid_pro", true, true, false, false},
+    {parakeet_v3_id, "Parakeet v3", "model_description_parakeet_v3", true, VocabularyBias::adjustable_weight, false, false},
+    {parakeet_v2_id, "Parakeet v2", "model_description_parakeet_v2", true, VocabularyBias::adjustable_weight, false, true},
+    {nemotron_id, "Nemotron 3.5 Streaming", "model_description_nemotron", false, VocabularyBias::fixed_weight, true, false},
+    {moonshine_small_id, "Moonshine Small", "model_description_moonshine_small", false, VocabularyBias::adjustable_weight, true, true},
+    {fluid_mini_id, "Fluid Speech Mini", "model_description_fluid_mini", true, VocabularyBias::adjustable_weight, false, true},
+    {fluid_pro_id, "Fluid Speech Pro", "model_description_fluid_pro", true, VocabularyBias::adjustable_weight, false, false},
 };
 
 inline const ModelInfo* find_model_info(std::string_view id) {
@@ -130,10 +134,16 @@ struct Profile {
     bool moonshine_small() const { return id == moonshine_small_id; }
     bool fluid() const { return id == fluid_mini_id || id == fluid_pro_id; }
     bool supports_beam() const { const auto* model = info(); return model && model->beam; }
-    bool supports_vocabulary_weight() const { const auto* model = info(); return model && model->vocabulary_weight; }
+    bool supports_vocabulary_weight() const {
+        const auto* model = info();
+        return model && model->vocabulary_bias == VocabularyBias::adjustable_weight;
+    }
     bool supported() const { return info() != nullptr; }
     bool english_only() const { const auto* model = info(); return model && model->english_only; }
-    bool supports_vocabulary(bool early = false) const { return supported() && !(early && streaming()); }
+    bool supports_vocabulary(bool early = false) const {
+        const auto* model = info();
+        return model && model->vocabulary_bias != VocabularyBias::unsupported && !(early && model->streaming);
+    }
     bool streaming() const { const auto* model = info(); return model && model->streaming; }
     const ModelInfo* info() const { return find_model_info(id); }
     bool available() const { return !path.empty(); }
@@ -161,7 +171,7 @@ struct Settings {
     uint32_t monitor_gain_percent = XSL_DEFAULT_MONITOR_GAIN_PERCENT;
 
     bool lexical_bias_enabled() const {
-        return vocabulary_enabled.value_or(!profile.moonshine_small()) &&
+        return profile.supports_vocabulary() && vocabulary_enabled.value_or(!profile.moonshine_small()) &&
             (!profile.supports_vocabulary_weight() || vocabulary_weight != 0.0f);
     }
 };
@@ -201,7 +211,13 @@ public:
     void cancel_microphone_test(Clock::time_point now);
     bool busy() const { return active_.has_value(); }
     bool ready() const { return ready_; }
-    bool service_ready() const { return ready_ && configuration_ == Configuration::confirmed && !draining_session_; }
+    bool service_ready() const {
+        return ready_ && configuration_ == Configuration::confirmed && !draining_session_ && !unload_deadline_;
+    }
+    std::optional<int> active_client(uint64_t session) const {
+        if (active_ && active_->id == session) return active_->client;
+        return {};
+    }
     uint32_t service_status() const { return service_ready() ? uint32_t(XSL_OK) : engine_unavailable_; }
     bool restart_due(Clock::time_point now) const;
     bool preload_timed_out(Clock::time_point now) const;
@@ -237,7 +253,7 @@ private:
     void configure(Clock::time_point now);
     void send_configuration(Clock::time_point now);
     bool should_preload() const;
-    void configure_audio();
+    void configure_audio(Clock::time_point now);
     void abort_session(uint32_t status, uint32_t stage, Clock::time_point now);
     void recover_profile(Clock::time_point now);
     void unload(Clock::time_point now);
@@ -269,7 +285,7 @@ private:
     bool preload_deferred_ = false, rollback_allowed_ = true;
     bool rollback_pending_ = false, rollback_confirmed_ = false;
     uint64_t draining_session_ = 0;
-    std::optional<Clock::time_point> configure_retry_, unload_retry_;
+    std::optional<Clock::time_point> configure_retry_, audio_retry_, unload_retry_, unload_deadline_;
     Clock::time_point drain_deadline_{}, configure_deadline_{};
 };
 

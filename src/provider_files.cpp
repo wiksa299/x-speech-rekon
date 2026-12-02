@@ -102,7 +102,12 @@ void Provider::on_file_event(const std::string& type, const Json& message, Clock
         auto path = message.value("path", "");
         if (!wav_picker_failed_ && !path.empty()) start_test(TestSource::wav, std::move(path));
     } else if (type == "download_progress" && download_ticket_.matches(ticket) && !download_ticket_.expired(now)) {
-        downloaded_ = message.value("bytes", uint64_t(0));
+        const auto bytes = message.value("bytes", uint64_t(0));
+        // A new mirror reports its own byte count.
+        if (bytes && bytes != downloaded_ && bytes <= download_total_) {
+            downloaded_ = bytes;
+            download_ticket_.deadline = now + download_inactivity_limit;
+        }
     } else if (type == "download" && download_ticket_.matches(ticket) && !download_ticket_.expired(now)) {
         download_ticket_ = {};
         download_state_ = message.value("status", "error");

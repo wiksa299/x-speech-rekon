@@ -213,7 +213,9 @@ void Provider::draw_diagnostic() {
     ImGui::EndChild();
     if (ImGui::BeginChild("diagnostic-timings", {}, settings_panel_flags)) {
         window_.section_heading(tr("last_test_timings"));
-        ImGui::TextDisabled("%s", last_test_timing_summary().c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", last_test_timing_summary().c_str());
+        ImGui::PopStyleColor();
         if (!timings.empty()) draw_fields("last-test-fields", timings);
     }
     ImGui::EndChild();

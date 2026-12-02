@@ -3,11 +3,20 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <regex>
 #include <stdexcept>
 #include <thread>
 
 namespace {
 using namespace xsl;
+
+bool matches_english_reference(const std::string& text) {
+    static const std::regex heading(
+        R"(\bheading[\W_]+(?:270|2[\W_]+7[\W_]+0|two[\W_]+seven[\W_]+zero|two[\W_]+hundred[\W_]+(?:and[\W_]+)?seventy)\b)",
+        std::regex::icase);
+    static const std::regex gear(R"(\b(?:landing[\W_]+)?gear[\W_]+(?:is[\W_]+)?down\b)", std::regex::icase);
+    return std::regex_search(text, heading) && std::regex_search(text, gear);
+}
 
 class Check {
 public:
@@ -89,7 +98,7 @@ public:
 
     void transcribe_models(const fs::path& folder, const Json& catalog, const fs::path& wav,
                            const std::string& selection, bool microphone, std::string compute, const std::string& language,
-                           int beam_width) {
+                           int beam_width, bool expect_reference) {
         if (compute == "vulkan" || compute == "metal") {
             const auto prefix = compute + "/";
             const auto device = std::find_if(devices_.begin(), devices_.end(), [&](const Json& item) {
@@ -136,7 +145,7 @@ public:
             uint64_t session = 0;
             deliveries_.clear();
             check_status(broker_.begin_local(wav.u8string(), Clock::now(), session));
-            result(session, XSL_VOCAB_NONE, name + " offline");
+            result(session, XSL_VOCAB_NONE, name + " offline", expect_reference);
 
             settings.early = true;
             settings.load = LoadPolicy::on_activate;
@@ -171,7 +180,7 @@ public:
             }
             command(XSL_PTT_END, session);
             result(session, settings.profile.supports_vocabulary(settings.early) ? XSL_VOCAB_APPLIED : XSL_VOCAB_UNSUPPORTED,
-                   name + " PTT");
+                   name + " PTT", expect_reference);
             if (microphone) return;
         }
     }
@@ -252,21 +261,24 @@ private:
         }
         throw std::runtime_error("no CAPTURE_STARTED");
     }
-    void result(uint64_t session, uint32_t vocabulary, const std::string& name) {
+    void result(uint64_t session, uint32_t vocabulary, const std::string& name, bool expect_reference) {
         const auto end = Clock::now() + 22s;
         while (Clock::now() < end) {
             poll();
             for (const auto& event : deliveries_) {
                 if (event.session != session || event.kind != XSL_RESULT) continue;
                 check_status(event.status);
-                if (event.result.at("vocabulary") != vocabulary || event.result.value("text", "").empty())
+                const auto& text = event.result.at("text").get_ref<const std::string&>();
+                if (event.result.at("vocabulary") != vocabulary || text.empty())
                     throw std::runtime_error("unexpected result for " + name);
+                if (expect_reference && !matches_english_reference(text))
+                    throw std::runtime_error("expected heading 270 and gear down for " + name + ": " + text);
                 const auto& candidates = event.result.at("candidates");
                 if (!candidates.is_array() || candidates.size() > XSL_MAX_CANDIDATES ||
                     (!candidates.empty() && candidates.front() != event.result.at("text")))
                     throw std::runtime_error("unexpected ranked candidates for " + name);
                 std::cout << name << " [" << event.result.value("compute_ms", 0)
-                          << " ms, " << event.result.value("language", "") << "] " << event.result.value("text", "") << '\n';
+                          << " ms, " << event.result.value("language", "") << "] " << text << '\n';
                 if (candidates.size() > 1) std::cout << "Candidates: " << candidates.dump() << '\n';
                 return;
             }
@@ -330,8 +342,11 @@ int run(const std::vector<fs::path>& args) {
         if (std::find(args.begin(), args.end(), fs::path("--verify-files")) != args.end())
             check.verify_model_discovery(models, catalog);
         const auto wav = option("--wav");
+        const bool expect_reference = std::find(args.begin(), args.end(), fs::path("--expect-reference")) != args.end();
+        if (expect_reference && wav.empty()) throw std::runtime_error("--expect-reference requires --wav");
         if (!wav.empty()) {
             const auto microphone = std::find(args.begin(), args.end(), fs::path("--mic")) != args.end();
+            if (microphone && expect_reference) throw std::runtime_error("--expect-reference uses file audio");
             const auto compute = option("--compute").u8string();
             const auto language = option("--language").u8string();
             const auto width = option("--beam").u8string();
@@ -339,7 +354,7 @@ int run(const std::vector<fs::path>& args) {
                 throw std::runtime_error("--beam expects 1, 2, 3 or 4");
             check.transcribe_models(models, catalog, wav, selection, microphone,
                                     compute.empty() ? "cpu" : compute, language.empty() ? "auto" : language,
-                                    width.empty() ? 1 : width[0] - '0');
+                                    width.empty() ? 1 : width[0] - '0', expect_reference);
         }
         return 0;
     } catch (const std::exception& error) {

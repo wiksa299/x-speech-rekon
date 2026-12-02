@@ -197,7 +197,7 @@ if (vocabulary.status != XSL_OK) {
 }
 ```
 
-Check `vocabulary.status` for errors such as `XSL_VOCABULARY_LIMIT`. The provider copies the terms during the call and snapshots the requesting subscriber's list at `XSL_PTT_BEGIN`. Each new list replaces the previous one. An empty list clears it. The user's lexical bias switch controls whether the provider sends registered terms to the engine. The `vocabulary` field reports whether the model applied them, had no terms to apply, or the active decoding mode did not support them.
+Check `vocabulary.status` for errors such as `XSL_VOCABULARY_LIMIT`. The provider copies the terms during the call and snapshots the requesting subscriber's list at `XSL_PTT_BEGIN`. Each new list replaces the previous one. An empty list clears it. The user's lexical bias setting controls whether the provider sends registered terms to the engine. The `vocabulary` field reports whether the model applied them, had no terms to apply, or the active decoding mode did not support them.
 
 A successful event can carry up to `XSL_MAX_CANDIDATES` ranked hypotheses. Check `event->struct_size >= sizeof(XslEvent)` before reading `candidate_count` and `candidates`. Each `XslString` supplies a UTF-8 pointer and byte length. Element zero matches `text`. Copy any data you need before returning from the XPLM callback. Your plugin is responsible for validating the text and any action it derives from it.
 
@@ -211,7 +211,7 @@ ABI v1 fixes the numeric message, operation, status and event codes and the size
 
 | Dataref | Integer value |
 | --- | --- |
-| `xspeech_listen/service/ready` | `1` when the engine has confirmed its current configuration and has completed any recovery or preload. |
+| `xspeech_listen/service/ready` | `1` when the engine has confirmed its current configuration and has completed any recovery, preload or unload. |
 | `xspeech_listen/model/state` | `0` unavailable, `1` unloaded, `2` loading, `3` loaded. |
 | `xspeech_listen/ptt/busy` | `1` during an accepted PTT or built-in test, through its terminal result. |
 
@@ -229,23 +229,25 @@ Open **Diagnostics → Copy diagnostics** for versions, engine and model state, 
 
 Listen saves confirmed changes to `x-speech-listen.json` in a separate process, even when recognition is disabled. **Settings storage** in Diagnostics shows when a save is in progress or needs a retry. If model identification finishes during a PTT, Listen saves the confirmed selection and applies it after the take. The last working model remains available for recovery. On shutdown, Listen gives the latest queued save up to 350 ms to complete before cancelling the writer. An interrupted write leaves the last complete preferences file available.
 
-The **Engine** panel shows the helper's status, the inference engine name and any known reason for a failure. The **Engine enabled** or **Engine disabled** button toggles the saved engine state across simulator sessions. **Suspend** stops it for the current plugin session. **Restart engine** restarts the helper while retaining the active profile, subscriptions and activity history. It is also available during model preload. If a preload stalls for 60 seconds, Listen restarts the helper and loads that model on the next use. The saved preload preference is kept. The reason appears in Diagnostics until you reselect the model or restart the engine. The compute selector lists CPU and detected Vulkan or Metal devices. In CPU mode, the selected number of threads applies from the next transcription without restarting the engine or reloading a loaded model.
+The **Engine** panel shows the helper's status, the inference engine name and any known reason for a failure. The red **Disable engine** and green **Enable engine** actions change the saved engine state across simulator sessions. **Suspend** stops it for the current plugin session. **Restart engine** restarts the helper while retaining the active profile, subscriptions and activity history. It is also available during model preload. If a preload stalls for 60 seconds, Listen restarts the helper and loads that model on the next use. The saved preload preference is kept. The reason appears in Diagnostics until you reselect the model or restart the engine. The compute selector lists CPU and detected Vulkan or Metal devices. In CPU mode, the selected number of threads applies from the next transcription without restarting the engine or reloading a loaded model.
 
 After repeated failures, Listen spaces automatic restarts by up to eight seconds. Ten seconds of stable service restore the initial retry delay. **Restart engine** is available during this wait. The provider reports the service as unavailable while it waits to retry.
 
-**Resident engine RAM** shows the helper's resident memory, including the model pages in RAM. GPU mode also shows estimated dedicated VRAM or shared GPU allocations for the helper when Vulkan or Metal can report them. Read shared GPU memory separately from RAM. The Engine and Diagnostics panels share a sample taken every two seconds while the window is open. If the GPU driver cannot provide a process reading, these panels can show the estimated size of the model weights placed on that GPU. A dash indicates an unavailable reading.
+**Engine RAM (model included)** shows the helper's physical memory use, including mapped model pages already in RAM. On Windows this is the process working set. CPU inference can bring additional mapped pages into RAM on the first transcription. The Engine and Diagnostics panels share a sample taken every two seconds while the window is open. They also refresh it after model state changes and successful transcriptions. GPU mode shows estimated dedicated VRAM or shared GPU allocations for the helper when the backend can report them. Shared GPU memory can overlap with resident RAM. When allocation data is unavailable, the panels can show the estimated size of model weights placed on that GPU. A dash indicates an unavailable reading.
 
 **Diagnostics → Last test timings** shows the most recent successful test with its model, quantization and effective compute device. The loading time includes file verification and any model preparation. Audio preparation, encoding and decoding use the timings reported by the engine. Missing measurements appear as dashes. **Copy diagnostics** includes these readings.
 
 The **Models** panel shows the model's load state and identifies the model in memory. The description below the selector lists the selected model's languages, features and resource class for the chosen quantization. The resource class comes from the peak RAM measured for the catalog file in a Linux CPU benchmark. **Use this model** appears when you select a different model, quantization or file. It also lets you retry a model after a failed load, including when a replacement has the same filename. Load and unload policy changes apply automatically. The **Inactivity (minutes)** slider appears with **After inactivity** and applies the selected delay when you release the slider. At startup, Listen looks for the selected model and quantization in the current folder even if the file moved. If needed, it verifies the last working selection before trying another compatible file. It can also restore the last working model after a model fails to load.
 
-Under **Recognition**, enable **Lexical bias** to use the requesting plugin's vocabulary. **Weight** controls how strongly compatible models favor it. The reset arrow restores the model default. A weight of zero disables bias. Moonshine Small defaults to bias off. In **Decoding paths**, select **1** for greedy decoding or **2–4** for a beam on Parakeet v2/v3 and Fluid. A wider beam can return additional ranked hypotheses and take longer. Moonshine Small and Nemotron support **Early decoding**, which starts while you speak. Turn it off to use a caller's lexicon.
+Under **Recognition**, set **Lexical bias** to **Enabled** to use the requesting plugin's vocabulary. **Weight** controls how strongly compatible models favor it. **Restore default** restores the selected model’s default weight. Select **Disabled** to disable both weight controls while keeping the saved weight. A weight of zero disables bias. Moonshine Small defaults to bias off. In **Decoding paths**, select **1** for greedy decoding or **2–4** for a beam on Parakeet v2/v3 and Fluid. A wider beam can return additional ranked hypotheses and take longer. Moonshine Small and Nemotron support **Early decoding**, which starts while you speak. Turn it off to use a caller's lexicon.
 
 You can paste a path from the system clipboard into **Models folder**. While the draft differs from the active folder, Listen shows the active path between the field and the buttons. The new path becomes active after **Apply** and a successful scan.
 
 Fluid Speech Mini downloads from FluidVoice. **Fluid Speech Pro Q8_0** downloads the [CrispASR conversion](https://huggingface.co/cstr/fluid-speech-pro-GGUF) with the residual encoder block and normal transcription. Existing FluidVoice Pro files remain usable. Download the new file from **Models**, then select **Use this model** to switch. Listen can reuse the scan result when the Fluid file is still the same. It verifies the GGUF before loading and prepares a compatible temporary copy. This requires temporary disk space roughly equal to the download size. The temporary copy is reused until the model file changes or the engine exits. Listen cleans up the engine’s temporary folder during shutdown and restart, including after a forced stop. A failed integrity check leaves the damaged file in place and keeps the download available. A verified download uses a distinct filename when needed.
 
 Listen removes its abandoned download file when it next scans that models folder or starts another download there. The scan leaves active downloads alone. It also removes partial files from older Listen builds if they match a catalog filename and have been untouched for at least 24 hours.
+
+A download can continue as long as it reports new bytes. Listen cancels it after 30 minutes without progress. Repeated scans reuse verification for unchanged Fluid files in the same folder and catalog.
 
 Enable **Microphone → Microphone Indicator → Show in flight** for a movable indicator inside X‑Plane. It shows **Idle**, **Waiting for audio** after a PTT request starts, or **Capture** once audio arrives. The window is compact when the requester name is hidden. Set **Background opacity** and **Border opacity** independently. At 0% for both, the icon and status text remain visible. Listen saves the indicator position and settings.
 
@@ -283,16 +285,16 @@ cmake --build build/dev
 ctest --test-dir build/dev --output-on-failure
 ```
 
-The pinned public transcribe.cpp source is built with the bundled patches in `cmake/`. CMake uses Git to apply it. This keeps the build reproducible on GitHub Actions.
+The pinned public transcribe.cpp source is built with the two bundled patches in `cmake/`. CMake applies them with Git in a build-directory copy. Editing either patch triggers reconfiguration and updates the compiled sources. Use a clean upstream tree for a local transcribe.cpp override when editing the patches.
 
 Use the helper to download or verify the catalog model variants and test file transcription and WAV-driven PTT.
 
 ```sh
 build/dev/xsl-check --engine build/dev/xsl-engine --catalog assets/catalog.json \
-  --models /path/to/models --fetch --wav assets/test-en.wav
+  --models /path/to/models --fetch --wav assets/test-en.wav --expect-reference
 ```
 
-Add `-DXSL_TEST_MODELS=/path/to/models` when configuring CMake to include that test in CTest. Use `--mic --profile parakeet-tdt-0.6b-v3/Q8_0` to test a real microphone. The other tests run without a microphone or X‑Plane. The Windows build uses native file dialogs and the system clipboard. On Linux, the WAV picker uses Zenity or KDialog and copying diagnostics uses `wl-copy` on Wayland or `xclip` on X11, when available.
+Add `-DXSL_TEST_MODELS=/path/to/models` when configuring CMake to include that test in CTest. With `--expect-reference`, the result must include heading 270 and gear down from the bundled English sample. For arbitrary WAVs or a real microphone, omit that option. Use `--mic --profile parakeet-tdt-0.6b-v3/Q8_0` to test a real microphone. The other tests run without a microphone or X‑Plane. The Windows build uses native file dialogs and the system clipboard. On Linux, the WAV picker uses Zenity or KDialog and copying diagnostics uses `wl-copy` on Wayland or `xclip` on X11, when available.
 
 On an AVX2-capable Linux development machine, the tested configuration uses `-DXSL_LINUX_AVX2=ON`. Build with `-DXSL_VULKAN=ON` and provide Vulkan headers, the loader library, `glslc` and the SPIRV-Headers CMake package. Pass `--compute vulkan` to `xsl-check` to test the first detected adapter. The Windows ZIP automatically selects a compatible ggml CPU backend. The generic backend can exceed the transcription time limits on slower processors.
 

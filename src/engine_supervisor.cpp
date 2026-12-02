@@ -9,8 +9,8 @@ constexpr auto maximum_retry = 8000ms;
 constexpr auto stable_service = 10s;
 } // namespace
 
-EngineSupervisor::EngineSupervisor(fs::path executable)
-    : process_(std::move(executable)), worker_([this] { run(); }) {}
+EngineSupervisor::EngineSupervisor(fs::path executable, Process::MonitorSink monitor)
+    : process_(std::move(executable), Process::Mode::engine, std::move(monitor)), worker_([this] { run(); }) {}
 
 EngineSupervisor::~EngineSupervisor() { close(); }
 

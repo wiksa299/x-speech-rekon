@@ -5,6 +5,7 @@
 #include <miniaudio.h>
 
 #include "audio.hpp"
+#include "monitor_pcm.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -436,7 +437,8 @@ void MicrophoneCapture::prepare(const AudioInput& input) {
 
 void MicrophoneCapture::record(Recording& target, const AudioInput& input, const fs::path& injection, float monitor_gain,
                               const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
-                              const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report) {
+                              const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report,
+                              const std::function<void(const float*, size_t)>& monitor) {
     struct CloseFlag { Recording& value; ~CloseFlag() { value.closed = true; } } close{target};
     CaptureState state{target, released, cancelled, monitor_gain};
     if (released || cancelled) return;
@@ -471,6 +473,7 @@ void MicrophoneCapture::record(Recording& target, const AudioInput& input, const
     } stop{active};
 
     bool started = false;
+    size_t monitored = 0;
     auto next_level = Clock::now();
     const auto warm_deadline = next_level + 150ms;
     while (!released && !cancelled) {
@@ -490,6 +493,11 @@ void MicrophoneCapture::record(Recording& target, const AudioInput& input, const
             report(level, !started, count, target.microphone_test ? active->device.capture.name : "", active->monitoring);
             started = true;
             next_level = now + 100ms;
+        }
+        if (monitor && count - monitored >= sample_rate / 100) {
+            const auto frames = std::min(count - monitored, monitor_chunk_frames);
+            monitor(target.samples.data() + count - frames, frames);
+            monitored = count;
         }
         if (target.microphone_test && count == target.samples.size()) break;
         std::this_thread::sleep_for(5ms);

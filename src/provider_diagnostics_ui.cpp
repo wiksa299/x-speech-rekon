@@ -101,15 +101,8 @@ std::vector<std::pair<std::string, std::string>> Provider::diagnostic_fields() c
         if (mode == "capture_only") {
             monitoring = tr("capture_only_monitoring_unavailable");
         } else {
-            monitoring = mode == "low_latency" ? tr("low_latency") :
-                last_monitoring_.at("fallback").get<bool>() ? tr("standard_fallback") :
-                tr("standard");
-            const auto output_rate = last_monitoring_.at("output_rate").get<uint32_t>();
-            const auto frames = last_monitoring_.at("output_period_frames").get<uint32_t>();
-            char detail[112];
-            std::snprintf(detail, sizeof(detail), tr("monitoring_stream_details"),
-                last_monitoring_.at("stream_rate").get<uint32_t>(), output_rate, frames);
-            monitoring += detail;
+            const auto route = last_monitoring_.at("route").get<std::string>();
+            monitoring = std::string(tr(("monitoring_output_" + route).c_str())) + " · " + tr(mode.c_str());
         }
     }
     std::vector<std::pair<std::string, std::string>> fields = {
@@ -146,10 +139,6 @@ std::vector<std::pair<std::string, std::string>> Provider::diagnostic_fields() c
 }
 
 void Provider::draw_diagnostic() {
-    if (!ImGui::BeginChild("diagnostic-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
-        ImGui::EndChild();
-        return;
-    }
     const auto fields = diagnostic_fields();
     const auto timings = last_test_timing_fields();
     if (clipboard_copy_.valid() && clipboard_copy_.wait_for(0ms) == std::future_status::ready) {
@@ -230,7 +219,6 @@ void Provider::draw_diagnostic() {
             ImGui::TextWrapped("%s", activity_status(incident.status, incident.stage, incident.source));
         }
     }
-    ImGui::EndChild();
     ImGui::EndChild();
 }
 

@@ -2,6 +2,7 @@
 
 #include "activity.hpp"
 #include "engine_supervisor.hpp"
+#include "monitor_output.hpp"
 #include "preferences_writer.hpp"
 #include "window.hpp"
 
@@ -72,6 +73,7 @@ public:
     int model_state() const { return static_cast<int>(broker_.model_state()); }
     bool ptt_busy() const { return broker_.busy(); }
     void request(int sender, XslRequest& command);
+    void audio_bank_unloading();
 
 private:
     enum class EngineMode { enabled, suspended, disabled };
@@ -92,6 +94,7 @@ private:
     float tick();
     void wake_flight_loop();
     bool receive_engine();
+    bool send_engine_command(const Json& command);
     void on_engine_event(const Json& message, Clock::time_point now);
     void on_inference_event(InferenceEvent event, const Json& message, Clock::time_point now);
     void on_file_event(const std::string& type, const Json& message, Clock::time_point now);
@@ -166,6 +169,7 @@ private:
     void update_micro_indicator();
     void draw_micro_settings();
     void draw_settings();
+    void draw_page(const char* id, void (Provider::*body)());
     void draw_diagnostic();
     void start_test(TestSource source, std::string wav = {});
     std::string microphone_label() const;
@@ -178,6 +182,7 @@ private:
     std::string folder_draft_;
     std::optional<std::string> folder_change_;
     PreferencesWriter writer_;
+    MonitorOutput monitor_;
     EngineSupervisor engine_;
     Broker broker_;
     Window window_;

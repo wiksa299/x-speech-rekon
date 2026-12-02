@@ -64,7 +64,8 @@ public:
     void reset();
     void record(Recording& target, const AudioInput& input, const fs::path& injection, float monitor_gain,
                 const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
-                const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report);
+                const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report,
+                const std::function<void(const float*, size_t)>& monitor);
 
 private:
     struct Device;

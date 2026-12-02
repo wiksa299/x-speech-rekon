@@ -484,9 +484,7 @@ void Broker::set_settings(Settings settings, Clock::time_point now, bool reident
         return;
     }
     const bool audio_changed = settings.prepare_microphone != settings_.prepare_microphone ||
-        settings.microphone != settings_.microphone || settings.sidetone != settings_.sidetone ||
-        settings.low_latency_monitoring != settings_.low_latency_monitoring ||
-        (settings.monitor_gain_percent == 0) != (settings_.monitor_gain_percent == 0);
+        settings.microphone != settings_.microphone;
     const bool model_changed = settings_.profile.id != settings.profile.id || settings_.profile.path != settings.profile.path ||
         settings_.profile.sha256 != settings.profile.sha256 || settings_.compute != settings.compute ||
         settings_.load != settings.load;
@@ -506,8 +504,7 @@ void Broker::set_settings(Settings settings, Clock::time_point now, bool reident
 
 void Broker::configure_audio(Clock::time_point now) {
     if (send_({{"type", "prepare_audio"}, {"enabled", settings_.prepare_microphone},
-               {"microphone", settings_.microphone}, {"sidetone", settings_.sidetone && settings_.monitor_gain_percent != 0},
-               {"low_latency_monitoring", settings_.low_latency_monitoring}}))
+               {"microphone", settings_.microphone}}))
         audio_retry_.reset();
     else audio_retry_ = now + 100ms;
 }

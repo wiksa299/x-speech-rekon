@@ -50,18 +50,14 @@ void activity_time(const char* label, uint32_t milliseconds) {
 } // namespace
 
 void Provider::draw_activity() {
-    if (!ImGui::BeginChild("activity-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
-        ImGui::EndChild();
-        return;
-    }
     const char* heading = tr("recent_requests");
     const auto subscribers_label = std::string(tr("subscribers")) +
         " (" + std::to_string(subscribers_.size()) + ")";
     const float room = ImGui::GetContentRegionAvail().x;
-    constexpr float chevron_half_width = 3.5f, chevron_half_height = 2.f, chevron_gap = 8.f;
+    constexpr float arrow_half_width = 5.f, arrow_half_height = 3.f, arrow_gap = 8.f;
     const auto& style = ImGui::GetStyle();
     const float button_width = ImGui::CalcTextSize(subscribers_label.c_str()).x + 2 * style.FramePadding.x +
-        chevron_gap + 2 * chevron_half_width;
+        arrow_gap + 2 * arrow_half_width;
     const float button_x = ImGui::GetCursorPosX() + room - button_width;
     window_.section_heading(heading);
     if (ImGui::GetItemRectSize().x + button_width + style.ItemSpacing.x <= room) ImGui::SameLine(button_x);
@@ -71,13 +67,11 @@ void Provider::draw_activity() {
     if (ImGui::Button(button.c_str(), {button_width, 0.f})) ImGui::OpenPopup("subscriber-list");
     ImGui::PopStyleVar();
     const auto button_corner = ImGui::GetItemRectMax();
-    const float chevron_x = button_corner.x - style.FramePadding.x - chevron_half_width;
-    const float chevron_y = (ImGui::GetItemRectMin().y + button_corner.y) * .5f;
-    const float slope = ImGui::IsPopupOpen("subscriber-list") ? -chevron_half_height : chevron_half_height;
-    const ImVec2 chevron[] = {{chevron_x - chevron_half_width, chevron_y - slope},
-                              {chevron_x, chevron_y + slope},
-                              {chevron_x + chevron_half_width, chevron_y - slope}};
-    ImGui::GetWindowDrawList()->AddPolyline(chevron, IM_ARRAYSIZE(chevron), ImGui::GetColorU32(ImGuiCol_Text), 0, 1.5f);
+    const float arrow_x = button_corner.x - style.FramePadding.x - arrow_half_width;
+    const float arrow_y = (ImGui::GetItemRectMin().y + button_corner.y) * .5f;
+    const float slope = ImGui::IsPopupOpen("subscriber-list") ? -arrow_half_height : arrow_half_height;
+    ImGui::GetWindowDrawList()->AddTriangleFilled({arrow_x - arrow_half_width, arrow_y - slope},
+        {arrow_x, arrow_y + slope}, {arrow_x + arrow_half_width, arrow_y - slope}, ImGui::GetColorU32(ImGuiCol_Text));
     ImGui::SetNextWindowPos({button_corner.x, button_corner.y + 6}, ImGuiCond_Appearing, {1, 0});
     ImGui::SetNextWindowSizeConstraints({std::min(222.f, room), 0}, {std::min(380.f, room), 295});
     if (ImGui::BeginPopup("subscriber-list")) {
@@ -90,7 +84,6 @@ void Provider::draw_activity() {
         ImGui::EndPopup();
     }
     draw_recent_requests();
-    ImGui::EndChild();
 }
 
 void Provider::draw_recent_requests() {
@@ -115,6 +108,7 @@ void Provider::draw_recent_requests() {
             const bool has_details = !row.text.empty() || !row.model.empty() || row.latency_ms ||
                 row.progress.first_audio_ms() || row.progress.capture_delay_ms() || released_without_audio;
             const auto indent = ImGui::GetTreeNodeToLabelSpacing();
+            float source_x = ImGui::GetCursorPosX() + indent;
             const auto state_width = ImGui::CalcTextSize(state).x;
             const auto state_column = std::min(state_width + 2.f, ImGui::GetContentRegionAvail().x * .45f);
             bool open = false;
@@ -123,6 +117,7 @@ void Provider::draw_recent_requests() {
                 ImGui::TableSetupColumn("source", ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn("status", ImGuiTableColumnFlags_WidthFixed, state_column);
                 ImGui::TableNextColumn();
+                source_x = ImGui::GetCursorPosX() + indent;
                 const bool clipped = ImGui::CalcTextSize(source).x + indent > ImGui::GetContentRegionAvail().x;
                 ImGui::PushStyleColor(ImGuiCol_HeaderHovered, {1, 1, 1, .06f});
                 ImGui::PushStyleColor(ImGuiCol_HeaderActive, {1, 1, 1, .11f});
@@ -146,11 +141,12 @@ void Provider::draw_recent_requests() {
             ImGui::PopStyleVar();
 
             if (open) {
-                if (!row.text.empty()) window_.transcript(row.text.c_str());
+                if (!row.text.empty()) ImGui::TextWrapped("%s", row.text.c_str());
                 if (released_without_audio)
                     ImGui::TextDisabled("%s", activity_phase_label(phase));
                 draw_request_details(row);
             } else if (!row.text.empty()) {
+                ImGui::SetCursorPosX(source_x);
                 transcript_preview(row.text);
             }
         }
@@ -174,8 +170,8 @@ void Provider::draw_request_details(const Activity& row) {
         if (ImGui::BeginChild("request-recognition", {}, settings_panel_flags)) {
             ImGui::TextColored({0.50f, 0.74f, 1.f, 1.f}, "%s", tr("recognition"));
             if (ImGui::BeginTable("recognition-fields", 2, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchProp)) {
-                ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch, 0.6f);
-                ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.4f);
+                ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch, 0.5f);
+                ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.5f);
                 const auto model = std::string(model_label(row.model)) + " " + row.quant;
                 activity_field(tr("model"), model.c_str());
                 activity_field(tr("activity_model_at_start"),

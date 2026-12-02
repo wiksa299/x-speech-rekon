@@ -172,10 +172,6 @@ bool Provider::draw_engine_settings() {
 }
 
 void Provider::draw_settings() {
-    if (!ImGui::BeginChild("settings-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
-        ImGui::EndChild();
-        return;
-    }
     bool changed = false;
     if (ImGui::BeginChild("engine-settings", {}, settings_panel_flags)) changed = draw_engine_settings();
     ImGui::EndChild();
@@ -208,7 +204,6 @@ void Provider::draw_settings() {
             }
         }
     }
-    ImGui::EndChild();
     ImGui::EndChild();
 }
 
@@ -428,30 +423,36 @@ bool Provider::draw_recognition_settings() {
         const auto* reset = has_weight ? ui_label("restore_default_weight") : nullptr;
         const float button_width = reset ? ImGui::CalcTextSize(reset, nullptr, true).x + 2 * style.FramePadding.x : 0.f;
         constexpr float min_slider_width = 88.f;
-        const bool columns = has_weight && room >= paired_fields_min_width &&
+        const bool columns = has_weight &&
             column_width >= min_slider_width + button_width + spacing &&
             column_width >= ImGui::CalcTextSize(tr("vocabulary_bias")).x;
         const auto mode_width = has_weight ? room : std::min(120.f, room);
         const char* modes[] = {tr("vocabulary_bias_enabled"), tr("vocabulary_bias_disabled")};
         int mode = enabled && !early ? 0 : 1;
         ImGui::BeginDisabled(early);
-        ImGui::BeginGroup();
+        const bool paired = columns && begin_paired_fields("vocabulary-controls");
+        if (paired) ImGui::TableNextColumn();
         settings_label("vocabulary_bias", "vocabulary_bias_help");
-        ImGui::SetNextItemWidth(columns ? column_width : mode_width);
+        if (paired) {
+            ImGui::TableNextColumn();
+            ImGui::BeginDisabled(!enabled);
+            settings_label("vocabulary_weight", "vocabulary_weight_help");
+            ImGui::EndDisabled();
+            ImGui::TableNextColumn();
+        }
+        ImGui::SetNextItemWidth(has_weight ? -1.f : mode_width);
         if (ImGui::Combo("##vocabulary-bias", &mode, modes, IM_ARRAYSIZE(modes))) {
             preferences_settings_.vocabulary_enabled = enabled = mode == 0;
             changed = true;
         }
-        ImGui::EndGroup();
         if (has_weight) {
-            if (columns) ImGui::SameLine();
-            ImGui::BeginGroup();
+            if (paired) ImGui::TableNextColumn();
             ImGui::BeginDisabled(!enabled);
-            settings_label("vocabulary_weight", "vocabulary_weight_help");
+            if (!paired) settings_label("vocabulary_weight", "vocabulary_weight_help");
             float weight = preferences_settings_.vocabulary_weight < 0.0f ? (active.moonshine_small() ? 2.0f : 3.0f) :
                 preferences_settings_.vocabulary_weight;
             const auto reserved = button_width + spacing;
-            ImGui::SetNextItemWidth(columns ? column_width - reserved : -reserved);
+            ImGui::SetNextItemWidth(-reserved);
             if (ImGui::SliderFloat("##vocabulary-weight", &weight, 0.0f, 4.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
                 preferences_settings_.vocabulary_weight = weight;
                 changed = true;
@@ -466,8 +467,8 @@ bool Provider::draw_recognition_settings() {
                 ImGui::SetTooltip("%s", tr("reset_vocabulary_weight"));
             ImGui::EndDisabled();
             ImGui::EndDisabled();
-            ImGui::EndGroup();
         }
+        if (paired) end_paired_fields();
         ImGui::EndDisabled();
         if (early) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));

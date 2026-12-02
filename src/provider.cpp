@@ -40,8 +40,9 @@ std::string plugin_string(int id, bool signature) {
 } // namespace
 
 Provider::Provider() : root_(plugin_root()), preferences_(preferences_path()),
-    writer_(preferences_, engine_path(root_)), engine_(engine_path(root_)),
-    broker_([&](const Json& command) { return engine_.send(command); },
+    writer_(preferences_, engine_path(root_)),
+    engine_(engine_path(root_), [&](uint64_t session, std::string_view pcm) { monitor_.offer(session, pcm); }),
+    broker_([&](const Json& command) { return send_engine_command(command); },
             [&](const Delivery& delivery) { pending_events_.push_back(delivery); }),
     window_([&] { draw(); }, 720, 610, root_ / "NotoSans-Regular.ttf", xplm_WindowDecorationRoundRectangle, true, 480) {
     load_catalog();
@@ -65,6 +66,7 @@ Provider::Provider() : root_(plugin_root()), preferences_(preferences_path()),
 
 Provider::~Provider() {
     shutting_down_ = true;
+    monitor_.stop();
     XPLMUnregisterFlightLoopCallback(tick_callback, this);
     maintain_preferences(Clock::time_point::max());
     broker_.shutdown();
@@ -73,6 +75,36 @@ Provider::~Provider() {
     engine_.close();
     XPLMDestroyMenu(menu_);
     XPLMRemoveMenuItem(XPLMFindPluginsMenu(), menu_index_);
+}
+
+bool Provider::send_engine_command(const Json& command) {
+    const auto& type = command.at("type");
+    if (type == "end" || type == "cancel") monitor_.stop(command.value("session", uint64_t(0)));
+    if (type != "begin" || !command.value("sidetone", false)) {
+        const bool sent = engine_.send(command);
+        if (sent && type == "begin" && command.contains("wav") && command.at("wav") == "") last_monitoring_ = {};
+        return sent;
+    }
+
+    auto capture = command;
+    const auto session = command.at("session").get<uint64_t>();
+    const auto low_latency = command.value("low_latency_monitoring", false);
+    const auto* route = monitor_.start(session, broker_.settings().monitor_radio, low_latency);
+    capture["sidetone"] = false;
+    capture["stream_monitor"] = route != nullptr;
+    if (!engine_.send(capture)) {
+        monitor_.stop(session);
+        return false;
+    }
+    last_monitoring_ = {{"mode", route ? (low_latency ? "low_latency" : "standard") : "capture_only"}};
+    if (route) last_monitoring_["route"] = route;
+    return true;
+}
+
+void Provider::audio_bank_unloading() {
+    if (!monitor_.session()) return;
+    monitor_.stop();
+    last_monitoring_ = {{"mode", "capture_only"}};
 }
 
 void Provider::request(int sender, XslRequest& command) {
@@ -133,7 +165,6 @@ void Provider::record_incident(uint32_t status, uint32_t stage, TestSource sourc
     case XSL_ENGINE_RESTARTING:
     case XSL_TIMEOUT:
     case XSL_NO_AUDIO:
-    case XSL_NO_SPEECH:
     case XSL_OUTPUT_TRUNCATED:
     case XSL_ENGINE_ERROR:
         break;
@@ -168,6 +199,7 @@ void Provider::restart_engine(bool recovery) {
 }
 
 void Provider::reset_engine(uint32_t status, Clock::time_point now) {
+    monitor_.stop();
     broker_.engine_lost(now, status);
     const bool microphone_interrupted = microphone_test_.session != 0;
     microphone_test_ = {};
@@ -313,6 +345,7 @@ float Provider::tick() {
         }
     }
     const bool failed = receive_engine();
+    if (monitor_.session() && !monitor_.playing()) audio_bank_unloading();
     broker_.tick(now);
     maintain_preferences(now);
     const bool recover = recovery_pending_ || protocol_fault_ || failed || broker_.restart_due(now);
@@ -447,6 +480,8 @@ PLUGIN_API int XPluginEnable() {
 }
 PLUGIN_API void XPluginDisable() { provider.reset(); }
 PLUGIN_API void XPluginReceiveMessage(XPLMPluginID sender, int message, void* parameter) {
+    if (provider && sender == XPLM_PLUGIN_XPLANE && message == XPLM_MSG_FMOD_BANK_UNLOADING)
+        provider->audio_bank_unloading();
     if (provider && message == XSL_MESSAGE_REQUEST && parameter) {
         try { provider->request(sender, *static_cast<XslRequest*>(parameter)); }
         catch (const std::exception&) { XPLMDebugString("X-Speech Listen: invalid request\n"); }

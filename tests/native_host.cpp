@@ -17,10 +17,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
+
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
@@ -31,6 +33,7 @@ using namespace xsl;
 static_assert(XSL_ABI_VERSION == 1u);
 
 int locale_test_engine();
+void test_monitor_output();
 
 namespace {
 struct Plugin {
@@ -328,6 +331,7 @@ int main(int argc, char** argv) {
             return run_preferences_writer(std::cin, std::cout);
         if (fs::path(argv[0]).filename() == "xsl-engine") return locale_test_engine();
         if (argc == 2 && std::string_view(argv[1]) == "--resize-grips") {
+            test_monitor_output();
             Window floating([] {}, 365, 400, {}, xplm_WindowDecorationSelfDecorated);
             floating.enable_resize_grips();
             floating.set_bounds({895, 934, 1260, 534});
@@ -450,8 +454,11 @@ int main(int argc, char** argv) {
             });
             engine.close();
 
+            std::atomic<unsigned> monitor_frames{0};
             const auto pressure = [&](const char* command) {
-                Process peer(helper);
+                Process peer(helper, Process::Mode::engine, [&](uint64_t session, std::string_view pcm) {
+                    if (session == 1 && pcm == "4000") ++monitor_frames;
+                });
                 require(peer.start() && peer.send({{"type", command}}), "start message pressure fixture");
                 until([&] { return peer.failed(); }); // The fixture closes its pipe after writing the result.
                 auto inbox = peer.drain();
@@ -459,6 +466,7 @@ int main(int argc, char** argv) {
                 return inbox.frames;
             };
             const auto mixed = pressure("fixture_telemetry_pressure");
+            require(monitor_frames == 200, "monitor PCM goes directly to its sink while the UI inbox is undrained");
             std::vector<std::string> reliable;
             unsigned levels = 0, progress = 0;
             for (const auto& frame : mixed) {
@@ -771,7 +779,7 @@ int main(int argc, char** argv) {
             draw(1);
             click(80, 1000);
             draw(1);
-            click(100, 1119); // Français in the expanded interface-language selector.
+            click(100, 1137); // Français in the expanded interface-language selector.
             require(menu_labels[1] == "Réglages" && menu_labels[2] == "Afficher le diagnostic", "manual override reaches both plugins");
             language = xplm_Language_English;
             draw(1);

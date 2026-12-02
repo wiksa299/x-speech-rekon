@@ -86,6 +86,14 @@ void pop_settings_style() {
     ImGui::PopStyleVar(4);
 }
 
+void inset_scroll_content() {
+    auto* page = ImGui::GetCurrentWindow();
+    if (!page->ScrollbarY || ImGui::GetContentRegionAvail().x <= 8.f) return;
+    // Keep ImGui's scrollbar geometry and inset only the content region.
+    page->WorkRect.Max.x -= 8.f;
+    page->ContentRegionRect.Max.x -= 8.f;
+}
+
 Window::Window(std::function<void()> draw, int width, int height, const std::filesystem::path& fallback_font,
                XPLMWindowDecoration decoration, bool section_headings, int minimum_width)
     : draw_content_(std::move(draw)), fallback_font_(fallback_font), section_headings_(section_headings) {

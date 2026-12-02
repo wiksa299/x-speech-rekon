@@ -135,10 +135,6 @@ void Provider::leave_microphone_page() {
 }
 
 void Provider::draw_microphone_page() {
-    if (!ImGui::BeginChild("microphone-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
-        ImGui::EndChild();
-        return;
-    }
     bool changed = false;
     if (ImGui::BeginChild("mic-input", {}, settings_panel_flags)) {
         window_.section_heading(tr("audio_input"), true);
@@ -179,6 +175,20 @@ void Provider::draw_microphone_page() {
         ImGui::BeginDisabled(broker_.busy());
         changed = settings_checkbox("enable_monitoring", &preferences_settings_.sidetone, "monitoring_tooltip");
         if (preferences_settings_.sidetone) {
+            const auto outputs = monitor_.outputs();
+            settings_label("monitoring_output");
+            if (outputs == AudioOutputs::separate) {
+                const char* routes[] = {tr("monitoring_output_radio"), tr("monitoring_output_main")};
+                int route = preferences_settings_.monitor_radio ? 0 : 1;
+                ImGui::SetNextItemWidth(-1);
+                if (ImGui::Combo("##monitoring-output", &route, routes, IM_ARRAYSIZE(routes))) {
+                    preferences_settings_.monitor_radio = route == 0;
+                    changed = true;
+                }
+            } else {
+                ImGui::TextDisabled("%s", tr(outputs == AudioOutputs::shared ?
+                    "monitoring_output_shared" : "unavailable"));
+            }
             const char* modes[] = {tr("standard"), tr("low_latency")};
             int mode = preferences_settings_.low_latency_monitoring ? 1 : 0;
             int gain = static_cast<int>(preferences_settings_.monitor_gain_percent);
@@ -212,7 +222,6 @@ void Provider::draw_microphone_page() {
     }
     ImGui::EndChild();
     if (ImGui::BeginChild("micro-indicator-settings", {}, settings_panel_flags)) draw_micro_settings();
-    ImGui::EndChild();
     ImGui::EndChild();
 }
 

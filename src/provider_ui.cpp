@@ -53,6 +53,7 @@ ImVec4 Provider::request_status_color(uint32_t status) {
     case XSL_BUSY:
     case XSL_ENGINE_RESTARTING: return amber_text;
     case XSL_CANCELLED:
+    case XSL_NO_SPEECH:
     case XSL_ENGINE_DISABLED:
     case XSL_ENGINE_SUSPENDED: return ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
     default: return red_text;
@@ -111,6 +112,14 @@ bool Provider::settings_checkbox(const char* key, bool* value, const char* hint)
     return changed;
 }
 
+void Provider::draw_page(const char* id, void (Provider::*body)()) {
+    if (ImGui::BeginChild(id, {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
+        inset_scroll_content();
+        (this->*body)();
+    }
+    ImGui::EndChild();
+}
+
 void Provider::draw() {
     refresh_language();
     if (local_held_ && !window_.pointer_pressed()) {
@@ -126,27 +135,27 @@ void Provider::draw() {
     xsl::push_settings_style();
     if (ImGui::BeginTabBar("provider-pages", ImGuiTabBarFlags_DrawSelectedOverline)) {
         if (ImGui::BeginTabItem(ui_label("settings"))) {
-            draw_settings();
+            draw_page("settings-scroll", &Provider::draw_settings);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(ui_label("microphone"))) {
             if (!microphone_page_active_ && broker_.ready()) engine_.send({{"type", "microphones"}});
             microphone_page_active_ = true;
-            draw_microphone_page();
+            draw_page("microphone-scroll", &Provider::draw_microphone_page);
             ImGui::EndTabItem();
         } else if (microphone_page_active_) {
             leave_microphone_page();
         }
         if (ImGui::BeginTabItem(ui_label("test"))) {
-            draw_test_page();
+            draw_page("test-scroll", &Provider::draw_test_page);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(ui_label("activity"))) {
-            draw_activity();
+            draw_page("activity-scroll", &Provider::draw_activity);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(ui_label("diagnostics"))) {
-            draw_diagnostic();
+            draw_page("diagnostic-scroll", &Provider::draw_diagnostic);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

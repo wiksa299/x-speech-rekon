@@ -46,15 +46,8 @@ void Provider::on_inference_event(InferenceEvent event, const Json& message, Clo
         next_memory_sample_ = {};
     }
     const auto session = event.id;
+    if (event.kind == Kind::result) monitor_.stop(session);
     const bool level_event = event.kind == Kind::level || event.kind == Kind::capture;
-    if (event.kind == Kind::capture && session && message.contains("monitoring")) {
-        const auto& monitoring = message.at("monitoring");
-        if (string_fields(monitoring, {"mode"}) && monitoring.contains("fallback") && monitoring["fallback"].is_boolean() &&
-            monitoring.contains("stream_rate") && monitoring["stream_rate"].is_number_unsigned() &&
-            monitoring.contains("output_rate") && monitoring["output_rate"].is_number_unsigned() &&
-            monitoring.contains("output_period_frames") && monitoring["output_period_frames"].is_number_unsigned())
-            last_monitoring_ = monitoring;
-    }
     if (session == test_session_ && level_event)
         test_level_ = message.value("level", 0.0f);
     if (session && session == microphone_test_.session && level_event && microphone_test_.capturing) {

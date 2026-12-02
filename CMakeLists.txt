@@ -186,7 +186,8 @@ if(XSL_BUILD_PLUGINS)
     endforeach()
     target_sources(xsl-provider PRIVATE src/provider_microphone.cpp src/provider_storage.cpp src/provider_requests.cpp src/provider_files.cpp
         src/provider_ui.cpp src/provider_settings_ui.cpp src/provider_test_ui.cpp
-        src/provider_activity_ui.cpp src/provider_diagnostics_ui.cpp)
+        src/provider_activity_ui.cpp src/provider_diagnostics_ui.cpp src/monitor_output.cpp)
+    target_link_libraries(xsl-provider PRIVATE ${CMAKE_DL_LIBS})
     target_compile_definitions(xsl-provider PRIVATE XSL_VERSION="${XSL_RELEASE_VERSION}")
     target_include_directories(xsl-provider PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     install(TARGETS xsl-provider LIBRARY DESTINATION X-Speech-Listen/64 COMPONENT xsl
@@ -250,7 +251,8 @@ if(BUILD_TESTING)
         --probe-microphone "${PROJECT_SOURCE_DIR}/assets/test-en.wav")
     set_tests_properties(microphone-test PROPERTIES TIMEOUT 20)
     if(XSL_BUILD_PLUGINS AND UNIX AND NOT APPLE)
-        add_executable(xsl-native-host tests/native_host.cpp tests/locale_engine.cpp)
+        add_executable(xsl-native-host tests/native_host.cpp tests/locale_engine.cpp tests/monitor_output.cpp
+            src/monitor_output.cpp)
         set_target_properties(xsl-native-host PROPERTIES ENABLE_EXPORTS ON CXX_VISIBILITY_PRESET default)
         target_link_libraries(xsl-native-host PRIVATE xsl_core xsl_imgui ${CMAKE_DL_LIBS})
         add_test(NAME resize-grips COMMAND xsl-native-host --resize-grips)

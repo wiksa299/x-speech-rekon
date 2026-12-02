@@ -2,6 +2,7 @@
 #include "desktop.hpp"
 #include "fluid_weights.hpp"
 #include "models.hpp"
+#include "monitor_pcm.hpp"
 #include "preferences_writer.hpp"
 
 #include <transcribe.h>
@@ -51,7 +52,7 @@ struct Begin {
           beam(std::clamp(request.value("beam_width", 1), 1, int(XSL_MAX_CANDIDATES))),
           boost(std::clamp(request.value("vocabulary_weight", -1.0f), -1.0f, 4.0f)),
           microphone_test(request.value("microphone_test", false)), timings(request.value("diagnostic_timings", false)),
-          early(request.value("early", false)) {
+          early(request.value("early", false)), stream_monitor(request.value("stream_monitor", false)) {
         if (microphone_test && !wav.empty()) throw std::invalid_argument("Invalid begin request");
     }
     uint64_t session, generation;
@@ -62,7 +63,7 @@ struct Begin {
     uint32_t gain;
     int cpu_threads, beam;
     float boost;
-    bool microphone_test, timings, early;
+    bool microphone_test, timings, early, stream_monitor;
 };
 
 struct Configure {
@@ -614,6 +615,17 @@ private:
     void capture_audio(MicrophoneCapture& microphone, Control& control) {
         const auto& request = control.request;
         const float gain = request.input.monitoring ? request.gain / 100.0f : 0.0f;
+        std::function<void(const float*, size_t)> monitor;
+        if (request.stream_monitor && request.gain && !request.microphone_test) {
+            monitor = [&](const float* samples, size_t count) {
+                if (control.released || control.cancelled) return;
+                std::unique_lock lock(output_, std::try_to_lock);
+                if (!lock) return;
+                const Json event{{"type", "monitor_pcm"}, {"session", request.session},
+                                 {"pcm", encode_monitor_pcm(samples, count, request.gain / 100.f)}};
+                std::cout << wire_frame(event) << std::flush;
+            };
+        }
         microphone.record(control.recording, request.input, request.injection, gain, control.released, control.cancelled,
             [&](float level, bool started, size_t count, const std::string& name, const CaptureMonitoring& monitoring) {
                 Json event = {{"type", started ? "capture" : "level"}, {"session", control.request.session}, {"level", level}};
@@ -628,7 +640,7 @@ private:
                         {"output_period_frames", monitoring.output_period_frames}};
                 }
                 publish(event);
-            });
+            }, monitor);
     }
 
     Json transcribe(Control& control);

@@ -2,6 +2,7 @@
 #include "activity.hpp"
 #include "preferences_writer.hpp"
 #include "file_lock.hpp"
+#include "monitor_pcm.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -226,6 +227,31 @@ static void test_engine_control_recovery() {
             "a new helper uses current audio settings and clears the old deadline");
 }
 
+static void test_monitor_pcm() {
+    MonitorPcm pcm;
+    const float samples[] = {-1.0f, .5f, 0.f, 1.0f};
+    pcm.offer(encode_monitor_pcm(samples, 4, .5f));
+    pcm.offer("00ffzzzz");
+    int16_t output[6]{};
+    pcm.read(output, 6);
+    require(output[0] == -16383 && output[1] == 8191 && output[2] == 0 && output[3] == 16383,
+            "monitor PCM preserves sample order, sign and configured gain");
+    require(output[4] == 0 && output[5] == 0, "an invalid block is ignored and a short buffer is padded with silence");
+    std::array<float, monitor_chunk_frames> full{};
+    full.fill(1);
+    auto packet = encode_monitor_pcm(full.data(), full.size(), 1);
+    pcm.offer(packet);
+    pcm.offer(packet);
+    std::array<int16_t, 900> received{};
+    pcm.read(received.data(), received.size());
+    require(received[monitor_chunk_frames - 1] == 32767 && received[monitor_chunk_frames] == 0,
+            "a saturated monitor buffer drops a block rather than accumulating latency");
+    pcm.offer(packet);
+    pcm.reset();
+    pcm.read(output, 6);
+    require(!output[0], "a new monitoring session starts with silence");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--write-preferences")
@@ -250,6 +276,7 @@ int main(int argc, char** argv) {
         fs::create_directory(models);
         test_download_cleanup(argv[1], models);
         test_engine_control_recovery();
+        test_monitor_pcm();
         auto now = Clock::time_point{};
         ActivityProgress microphone;
         microphone.requested_at = now;

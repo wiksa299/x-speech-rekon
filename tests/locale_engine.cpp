@@ -42,6 +42,7 @@ int locale_test_engine() {
             emit({{"type", "state"}, {"generation", 1}, {"state", XSL_MODEL_READY}});
             emit({{"type", "capture"}, {"session", 1}});
             for (int i = 1; i <= 200; ++i) {
+                emit({{"type", "monitor_pcm"}, {"session", 1}, {"pcm", "4000"}});
                 emit({{"type", "level"}, {"session", i}, {"level", i}});
                 emit({{"type", "download_progress"}, {"ticket", i}, {"bytes", i}});
             }

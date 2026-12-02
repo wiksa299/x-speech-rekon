@@ -6,10 +6,7 @@
 namespace xsl {
 
 void Provider::draw_test_page() {
-    if (ImGui::BeginChild("test-scroll", {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
-        if (ImGui::BeginChild("recognition-test", {}, settings_panel_flags)) draw_tests();
-        ImGui::EndChild();
-    }
+    if (ImGui::BeginChild("recognition-test", {}, settings_panel_flags)) draw_tests();
     ImGui::EndChild();
 }
 

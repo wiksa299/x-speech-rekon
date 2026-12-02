@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Route live microphone monitoring through X-Plane. Prefer Radio when it uses a separate device and offer Main audio as an explicit choice.
+- Align the lexical bias and weight controls, inset scrollable tabs, and refine Activity cards and the subscribers menu.
+- Treat a silent capture as a neutral result and keep it out of the incident log.
 - Retry the latest microphone preparation settings if the engine queue is full. Keep the confirmed model state until unloading completes, and recover if the engine stops responding.
 - Reuse Activity rendering slots and retain each request's expanded state while it remains in the history.
 - Keep progressing model downloads alive and reuse unchanged Fluid model verifications across scans.

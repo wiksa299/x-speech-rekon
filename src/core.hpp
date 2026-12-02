@@ -69,7 +69,8 @@ struct InferenceEvent {
 class Process {
 public:
     enum class Mode { engine, preferences };
-    explicit Process(fs::path executable, Mode mode = Mode::engine);
+    using MonitorSink = std::function<void(uint64_t, std::string_view)>;
+    explicit Process(fs::path executable, Mode mode = Mode::engine, MonitorSink monitor = {});
     ~Process();
     Process(const Process&) = delete;
     Process& operator=(const Process&) = delete;
@@ -167,6 +168,7 @@ struct Settings {
     bool early = false;
     bool prepare_microphone = false;
     bool sidetone = false;
+    bool monitor_radio = true;
     bool low_latency_monitoring = false;
     uint32_t monitor_gain_percent = XSL_DEFAULT_MONITOR_GAIN_PERCENT;
 

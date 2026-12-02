@@ -20,6 +20,7 @@ namespace xsl {
 inline constexpr ImGuiChildFlags settings_panel_flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
 inline constexpr float control_label_gap = 8.f;
 void push_settings_style();
+void inset_scroll_content();
 void pop_settings_style();
 
 class Window {

@@ -47,16 +47,16 @@ const char* Provider::activity_status(uint32_t status, uint32_t stage, TestSourc
     return status_label(status);
 }
 
-ImVec4 Provider::request_status_color(uint32_t status) {
+TextTone Provider::request_status_tone(uint32_t status) {
     switch (status) {
-    case XSL_OK: return green_text;
+    case XSL_OK: return TextTone::success;
     case XSL_BUSY:
-    case XSL_ENGINE_RESTARTING: return amber_text;
+    case XSL_ENGINE_RESTARTING: return TextTone::warning;
     case XSL_CANCELLED:
     case XSL_NO_SPEECH:
     case XSL_ENGINE_DISABLED:
-    case XSL_ENGINE_SUSPENDED: return ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-    default: return red_text;
+    case XSL_ENGINE_SUSPENDED: return TextTone::muted;
+    default: return TextTone::error;
     }
 }
 
@@ -113,10 +113,7 @@ bool Provider::settings_checkbox(const char* key, bool* value, const char* hint)
 }
 
 void Provider::draw_page(const char* id, void (Provider::*body)()) {
-    if (ImGui::BeginChild(id, {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
-        inset_scroll_content();
-        (this->*body)();
-    }
+    if (begin_scroll_page(id)) (this->*body)();
     ImGui::EndChild();
 }
 

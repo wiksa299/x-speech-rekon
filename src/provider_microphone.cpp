@@ -90,19 +90,22 @@ void Provider::draw_micro_indicator() {
     ImGui::Unindent(27);
 }
 
-std::string Provider::microphone_label() const {
+std::optional<std::string> Provider::microphone_label() const {
     if (preferences_settings_.microphone.empty())
         return tr("system_default");
     for (const auto& mic : microphones_)
         if (mic.at("id") == preferences_settings_.microphone) return mic.at("name").get<std::string>();
-    return tr("selected_microphone_missing");
+    return std::nullopt;
 }
 
 bool Provider::draw_microphone_selector() {
     const char* default_input = ui_label("system_default");
     const auto current = microphone_label();
     bool changed = false;
-    if (ImGui::BeginCombo("##microphone", current.c_str())) {
+    if (!current) ImGui::PushStyleColor(ImGuiCol_Text, amber_text);
+    const bool open = ImGui::BeginCombo("##microphone", current ? current->c_str() : tr("selected_microphone_missing"));
+    if (!current) ImGui::PopStyleColor();
+    if (open) {
         if (ImGui::Selectable(default_input, preferences_settings_.microphone.empty()) && !preferences_settings_.microphone.empty()) {
             preferences_settings_.microphone.clear();
             changed = true;
@@ -152,13 +155,16 @@ void Provider::draw_microphone_page() {
         if (ImGui::Button(refresh)) engine_.send({{"type", "microphones"}});
         ImGui::EndDisabled();
         if (!microphone_test_.device.empty()) {
-            ImGui::TextWrapped("%s · %s", tr("captured_from"), microphone_test_.device.c_str());
+            const auto text = std::string(tr("captured_from")) + " · " + microphone_test_.device;
+            wrapped_text(TextTone::muted, text.c_str());
         } else if (preferences_settings_.microphone.empty()) {
             const auto device = std::find_if(microphones_.begin(), microphones_.end(),
                 [](const Json& item) { return item.value("default", false); });
-            if (device != microphones_.end())
-                ImGui::TextWrapped("%s · %s", tr("detected_default"),
-                                   device->at("name").get_ref<const std::string&>().c_str());
+            if (device != microphones_.end()) {
+                const auto text = std::string(tr("detected_default")) + " · " +
+                    device->at("name").get_ref<const std::string&>();
+                wrapped_text(TextTone::muted, text.c_str());
+            }
         }
         changed |= settings_checkbox("prepare_microphone", &preferences_settings_.prepare_microphone,
                                       "prepare_microphone_hint");
@@ -186,8 +192,9 @@ void Provider::draw_microphone_page() {
                     changed = true;
                 }
             } else {
-                ImGui::TextDisabled("%s", tr(outputs == AudioOutputs::shared ?
-                    "monitoring_output_shared" : "unavailable"));
+                const bool shared = outputs == AudioOutputs::shared;
+                wrapped_text(shared ? TextTone::muted : TextTone::warning,
+                    tr(shared ? "monitoring_output_shared" : "unavailable"));
             }
             const char* modes[] = {tr("standard"), tr("low_latency")};
             int mode = preferences_settings_.low_latency_monitoring ? 1 : 0;
@@ -232,7 +239,7 @@ void Provider::draw_microphone_levels() {
     window_.section_heading(tr("microphone_check"));
     const char* status = status_label(take.status);
     const char* guide = tr("microphone_test_instructions");
-    ImVec4 color = request_status_color(take.status);
+    ImVec4 color = text_color(request_status_tone(take.status));
     if (take.capturing) {
         color = take.capture_ms && !take.ending ? green_text : amber_text;
         status = take.ending ? tr("finishing") :
@@ -315,7 +322,7 @@ void Provider::draw_microphone_levels() {
             tr("none") : "—");
         ImGui::EndTable();
     }
-    ImGui::TextWrapped("%s", guide);
+    wrapped_text(TextTone::muted, guide);
     const bool can_start = broker_.service_ready() && !broker_.busy() && !take.playing;
     ImGui::BeginDisabled(take.capturing ? take.ending : !can_start);
     ImGui::PushStyleColor(ImGuiCol_Button, primary_button);
@@ -353,11 +360,9 @@ void Provider::draw_microphone_levels() {
             take.playback_failed = !sent;
         }
         ImGui::EndDisabled();
-        if (take.playback_failed || take.has_take) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("%s", tr(take.playback_failed ? "audio_output_unavailable" : "recording_retention"));
-            ImGui::PopStyleColor();
-        }
+        if (take.playback_failed || take.has_take)
+            wrapped_text(take.playback_failed ? TextTone::error : TextTone::muted,
+                tr(take.playback_failed ? "audio_output_unavailable" : "recording_retention"));
     }
 }
 

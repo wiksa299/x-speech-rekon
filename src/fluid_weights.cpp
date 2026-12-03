@@ -69,11 +69,20 @@ bool FluidWeights::prepare(const std::string& id, const fs::path& original, std:
     constexpr size_t digest_bytes = 64;
     constexpr size_t hash_offset = 4;
     constexpr size_t payload_offset = hash_offset + 2 * digest_bytes;
-    auto recipe = id == fluid_mini_id ? recipe_bytes(fluid_mini_recipe) : recipe_bytes(fluid_pro_recipe);
-    const auto crispasr = recipe_bytes(fluid_pro_crispasr_recipe);
-    if (id == fluid_pro_id && crispasr.substr(hash_offset, digest_bytes) == digest) recipe = crispasr;
-    if (recipe.size() <= payload_offset || recipe.substr(0, hash_offset) != "XLF1" ||
-        recipe.substr(hash_offset, digest_bytes) != digest) return false;
+    const std::string_view pro_recipes[] = {recipe_bytes(fluid_pro_recipe), recipe_bytes(fluid_pro_crispasr_recipe),
+                                            recipe_bytes(fluid_pro_crispasr_q4_recipe)};
+    const auto has_digest = [&](std::string_view recipe) {
+        return recipe.size() > payload_offset && recipe.substr(0, hash_offset) == "XLF1" &&
+            recipe.substr(hash_offset, digest_bytes) == digest;
+    };
+    auto recipe = recipe_bytes(fluid_mini_recipe);
+    if (id == fluid_pro_id) {
+        const auto match = std::find_if(std::begin(pro_recipes), std::end(pro_recipes), has_digest);
+        if (match == std::end(pro_recipes)) return false;
+        recipe = *match;
+    } else if (id != fluid_mini_id || !has_digest(recipe)) {
+        return false;
+    }
 
     std::error_code error;
     const auto temporary = scratch.empty() ? fs::temp_directory_path(error) : scratch;

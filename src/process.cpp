@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include "monitor_pcm.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -312,9 +313,12 @@ void Process::Impl::read_messages() {
             if (message["type"] == "monitor_pcm") {
                 const auto session = message.find("session");
                 const auto pcm = message.find("pcm");
+                const auto rate = message.find("rate");
+                const auto frequency = rate == message.end() ? uint64_t(sample_rate) :
+                    rate->is_number_unsigned() ? rate->get<uint64_t>() : 0;
                 if (monitor && session != message.end() && session->is_number_unsigned() &&
-                    pcm != message.end() && pcm->is_string())
-                    monitor(session->get<uint64_t>(), pcm->get_ref<const std::string&>());
+                    pcm != message.end() && pcm->is_string() && valid_monitor_rate(frequency))
+                    monitor(session->get<uint64_t>(), static_cast<uint32_t>(frequency), pcm->get_ref<const std::string&>());
                 continue;
             }
             if (!enqueue_frame({std::move(message), received})) { invalid = true; break; }

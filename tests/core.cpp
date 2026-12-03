@@ -229,27 +229,66 @@ static void test_engine_control_recovery() {
 
 static void test_monitor_pcm() {
     MonitorPcm pcm;
+    pcm.reset(sample_rate);
     const float samples[] = {-1.0f, .5f, 0.f, 1.0f};
     pcm.offer(encode_monitor_pcm(samples, 4, .5f));
     pcm.offer("00ffzzzz");
     int16_t output[6]{};
-    pcm.read(output, 6);
+    pcm.read(output, 4);
     require(output[0] == -16383 && output[1] == 8191 && output[2] == 0 && output[3] == 16383,
             "monitor PCM preserves sample order, sign and configured gain");
-    require(output[4] == 0 && output[5] == 0, "an invalid block is ignored and a short buffer is padded with silence");
-    std::array<float, monitor_chunk_frames> full{};
+    pcm.read(output, 2);
+    require(output[0] == 0 && output[1] == 0, "an invalid block is ignored and an empty stream plays silence");
+    std::array<float, monitor_packet_frames(sample_rate)> full{};
     full.fill(1);
     auto packet = encode_monitor_pcm(full.data(), full.size(), 1);
-    pcm.offer(packet);
-    pcm.offer(packet);
-    std::array<int16_t, 900> received{};
-    pcm.read(received.data(), received.size());
-    require(received[monitor_chunk_frames - 1] == 32767 && received[monitor_chunk_frames] == 0,
+    const auto packets = (sample_rate / 10) / full.size();
+    for (size_t i = 0; i <= packets; ++i) pcm.offer(packet);
+    std::array<int16_t, monitor_packet_frames(sample_rate)> received{};
+    for (size_t i = 0; i < packets; ++i) {
+        pcm.read(received.data(), received.size());
+        require(received.front() == 32767 && received.back() == 32767, "queue retains full packets in order");
+    }
+    pcm.read(output, 1);
+    require(received.back() == 32767 && output[0] == 0,
             "a saturated monitor buffer drops a block rather than accumulating latency");
     pcm.offer(packet);
-    pcm.reset();
+    pcm.reset(sample_rate);
     pcm.read(output, 6);
     require(!output[0], "a new monitoring session starts with silence");
+}
+
+static void test_cpu_memory_reload() {
+    for (const auto policy : {LoadPolicy::on_use, LoadPolicy::on_activate}) {
+        std::vector<Json> sent;
+        std::vector<Delivery> delivered;
+        Broker broker([&](const Json& command) {
+            sent.push_back(command);
+            return true;
+        }, [&](const Delivery& event) { delivered.push_back(event); });
+        const auto now = Clock::now();
+        Settings preference;
+        preference.profile = {parakeet_110m_id, "Q6_K", "fixture", "/model"};
+        preference.load = policy;
+        broker.set_settings(preference, now);
+        broker.engine_online(now);
+        const auto generation = sent.back().at("generation").get<uint64_t>();
+        broker.accept({{"type", "state"}, {"state", XSL_MODEL_READY}, {"generation", generation},
+                       {"compute", "CPU"}, {"reduced_cpu_memory", false}}, now);
+
+        uint64_t session = 0;
+        require(broker.begin_local("/sample.wav", now, session) == XSL_OK, "warm model accepts WAV test");
+        const auto count = sent.size();
+        preference.reduce_cpu_memory = true;
+        broker.set_settings(preference, now);
+        require(sent.size() == count && broker.model_state() == XSL_MODEL_READY, "memory change waits for the current request");
+        broker.accept({{"type", "result"}, {"session", session}, {"status", XSL_OK}}, now);
+        require(delivered.back().status == XSL_OK && sent.size() == count + 1 &&
+                sent.back().at("type") == "configure" && sent.back().at("reduce_cpu_memory") == true,
+                "memory change reconfigures the model after the successful request");
+        require(sent.back().at("generation") > generation && sent.back().at("preload") == (policy == LoadPolicy::on_activate) &&
+                !broker.service_ready(), "reload follows the selected load policy");
+    }
 }
 
 int main(int argc, char** argv) {
@@ -262,9 +301,9 @@ int main(int argc, char** argv) {
         vocabulary_profile.id = nemotron_id;
         require(vocabulary_profile.supports_vocabulary() && !vocabulary_profile.supports_vocabulary_weight() &&
                 !vocabulary_profile.supports_vocabulary(true), "Nemotron has fixed bias after release");
-        vocabulary_profile.id = moonshine_small_id;
+        vocabulary_profile.id = parakeet_110m_id;
         require(vocabulary_profile.supports_vocabulary() && vocabulary_profile.supports_vocabulary_weight() &&
-                !vocabulary_profile.supports_vocabulary(true), "Moonshine retains its weight capability during early decoding");
+                !vocabulary_profile.streaming(), "Parakeet 110M has adjustable bias and decodes after release");
         const auto folder = fs::temp_directory_path() / ("xsl-storage-" + std::to_string(Clock::now().time_since_epoch().count()));
         require(fs::create_directory(folder), "create storage fixture directory");
         struct Cleanup {
@@ -276,6 +315,7 @@ int main(int argc, char** argv) {
         fs::create_directory(models);
         test_download_cleanup(argv[1], models);
         test_engine_control_recovery();
+        test_cpu_memory_reload();
         test_monitor_pcm();
         auto now = Clock::time_point{};
         ActivityProgress microphone;
@@ -456,6 +496,8 @@ int main(int argc, char** argv) {
                 "pausing sends no capture and preserves subscriptions");
         broker.engine_online(now);
         require(request(1, XSL_PTT_BEGIN).status == XSL_ENGINE_RESTARTING, "wait for configuration acknowledgement");
+        require(requests.back().at("type") == "configure" && requests.back().at("reduce_cpu_memory") == false,
+                "model preload defaults to the speed policy");
         confirm_configuration();
         require(broker.service_ready(), "engine online");
         XslString initial{"flight level", 12};
@@ -481,11 +523,13 @@ int main(int argc, char** argv) {
         require(requests.back().at("beam_width") == 3 && requests.back().at("vocabulary_weight") == 1.5f,
                 "decode settings snapshot");
         require(requests.back().at("cpu_threads") == 3, "PTT snapshots the configured CPU threads");
+        require(requests.back().at("reduce_cpu_memory") == false, "lazy model loads default to the speed policy");
         const auto sent_before_thread_change = requests.size();
         settings.cpu_threads = 2;
+        settings.reduce_cpu_memory = true;
         broker.set_settings(settings, now);
-        require(requests.size() == sent_before_thread_change && broker.settings().cpu_threads == 3,
-                "thread change waits for the current PTT to finish");
+        require(requests.size() == sent_before_thread_change && broker.settings().cpu_threads == 3 &&
+                !broker.settings().reduce_cpu_memory, "CPU settings wait for the current PTT to finish");
         require(request(1, XSL_SET_VOCABULARY, 0, &replace, 1).status == XSL_OK, "replace in flight");
         require(request(2, XSL_PTT_BEGIN).status == XSL_BUSY, "busy");
         require(request(2, XSL_PTT_END, one.session).status == XSL_STALE_SESSION, "owner only");
@@ -502,8 +546,8 @@ int main(int argc, char** argv) {
                 deliveries.back().result.at("quant") == "Q8_0" &&
                 deliveries.back().result.at("candidates") == Json::array({"FL250.", "FL 250."}),
                 "targeted delivery of ranked text");
-        require(requests.size() == sent_before_result && broker.service_ready() && broker.settings().cpu_threads == 2,
-                "thread change applies without reconfiguring the model or restarting the engine");
+        require(requests.size() == sent_before_result && broker.service_ready() && broker.settings().cpu_threads == 2 &&
+                broker.settings().reduce_cpu_memory, "CPU settings apply without restarting or reconfiguring the engine");
         settings.low_latency_monitoring = true;
         settings.monitor_gain_percent = 27;
         broker.set_settings(settings, now);
@@ -513,6 +557,7 @@ int main(int argc, char** argv) {
                 "gain and low-latency mode apply to this capture");
         require(requests.back().at("terms") == Json::array({"ready"}), "new vocabulary");
         require(requests.back().at("cpu_threads") == 2, "the next PTT uses the new thread count");
+        require(requests.back().at("reduce_cpu_memory") == true, "the next PTT carries the saved model load policy");
         now += 3s;
         broker.tick(now);
         require(deliveries.back().status == XSL_TIMEOUT &&

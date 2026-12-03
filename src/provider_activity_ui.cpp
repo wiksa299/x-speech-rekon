@@ -103,7 +103,7 @@ void Provider::draw_recent_requests() {
             const auto* state = row.pending ? activity_phase_label(phase) :
                 row.status == XSL_OK ? tr("transcribed") : activity_status(row.status, row.stage, row.source);
             const auto state_color = row.pending ? (phase == ActivityPhase::capturing ? green_text : amber_text) :
-                request_status_color(row.status);
+                text_color(request_status_tone(row.status));
             const bool released_without_audio = phase == ActivityPhase::released_before_audio && !row.pending;
             const bool has_details = !row.text.empty() || !row.model.empty() || row.latency_ms ||
                 row.progress.first_audio_ms() || row.progress.capture_delay_ms() || released_without_audio;
@@ -119,8 +119,8 @@ void Provider::draw_recent_requests() {
                 ImGui::TableNextColumn();
                 source_x = ImGui::GetCursorPosX() + indent;
                 const bool clipped = ImGui::CalcTextSize(source).x + indent > ImGui::GetContentRegionAvail().x;
-                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, {1, 1, 1, .06f});
-                ImGui::PushStyleColor(ImGuiCol_HeaderActive, {1, 1, 1, .11f});
+                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0, 0, 0, 0));
+                ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0, 0, 0, 0));
                 auto flags = ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_NoTreePushOnOpen;
                 if (!has_details) flags |= ImGuiTreeNodeFlags_Leaf;
                 ImGui::SetNextItemOpen(row.expanded, ImGuiCond_Always);

@@ -67,9 +67,10 @@ void Provider::draw_model_heading() {
 
 const char* Provider::engine_state_label() const {
     if (broker_.service_ready()) return tr("ready");
-    if (manually_restarting_ && (engine_status_ == XSL_ENGINE_RESTARTING || engine_status_ == XSL_OK))
+    if (broker_.ready()) return tr("engine_preparing");
+    if (engine_status_ == XSL_ENGINE_RESTARTING && (manually_restarting_ || engine_failure_))
         return tr("engine_restarting");
-    return status_label(broker_.ready() ? XSL_ENGINE_RESTARTING : engine_status_);
+    return status_label(engine_status_);
 }
 
 bool Provider::draw_engine_settings() {
@@ -83,7 +84,7 @@ bool Provider::draw_engine_settings() {
     std::string status = engine_state_label();
     if (ready) status += " · transcribe.cpp";
     status_heading(window_, tr("engine"), status.c_str(), color);
-    if (enabled && engine_failure_) ImGui::TextWrapped("%s", tr(engine_failure_));
+    if (enabled && engine_failure_) wrapped_text(TextTone::error, tr(engine_failure_));
 
     ImGui::BeginDisabled(busy);
     ImGui::PushStyleColor(ImGuiCol_Button, enabled ? ImVec4{.42f, .20f, .22f, 1} : ImVec4{.17f, .36f, .25f, 1});
@@ -108,7 +109,7 @@ bool Provider::draw_engine_settings() {
     const bool show_threads = preferences_settings_.compute == "cpu";
     const bool columns = show_threads && begin_paired_fields("engine-compute");
     if (columns) ImGui::TableNextColumn();
-    settings_label("compute_device");
+    settings_label("compute_device", "compute_device_help");
     if (columns) {
         ImGui::TableNextColumn();
         settings_label("cpu_threads", "cpu_threads_next_transcription");
@@ -142,20 +143,42 @@ bool Provider::draw_engine_settings() {
         ImGui::TextDisabled("%s", available);
     }
     if (columns) end_paired_fields();
+    const auto& profile = broker_.settings().profile;
+    const bool show_cpu_memory = preferences_settings_.compute == "cpu" && profile.supported();
+    if (show_cpu_memory) {
+        const bool compatible = profile.supports_reduced_cpu_memory();
+        settings_label("cpu_memory", compatible ? "cpu_memory_help" : "cpu_memory_unsupported");
+        auto& reduce = preferences_settings_.reduce_cpu_memory;
+        const char* const modes[] = {"cpu_memory_speed", "cpu_memory_reduced"};
+        ImGui::SetNextItemWidth(std::min(280.f, ImGui::GetContentRegionAvail().x));
+        ImGui::BeginDisabled(!compatible);
+        if (ImGui::BeginCombo("##cpu-memory", tr(modes[reduce]))) {
+            for (int mode = 0; mode < 2; ++mode) {
+                if (ImGui::Selectable(tr(modes[mode]), mode == reduce) && mode != reduce) {
+                    reduce = mode != 0;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+    }
     ImGui::EndDisabled();
 
     const auto& actual = broker_.actual_compute();
-    const bool show_effective = broker_.cpu_fallback() ||
+    const bool fallback = broker_.cpu_fallback();
+    const bool show_effective = fallback ||
         (!actual.empty() && actual != compute_label(preferences_settings_.compute));
     if (broker_.model_state() == XSL_MODEL_READY && show_effective) {
-        const char* device = broker_.cpu_fallback() ? tr("cpu_fallback") : actual.c_str();
-        ImGui::TextWrapped("%s · %s", tr("effective_compute"), device);
+        const auto text = std::string(tr("effective_compute")) + " · " + (fallback ? tr("cpu_fallback") : actual.c_str());
+        wrapped_text(fallback ? TextTone::warning : TextTone::muted, text.c_str());
     }
     const auto memory = engine_memory_fields();
     const auto spacing = ImGui::GetStyle().ItemSpacing.x;
     const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     for (size_t index = 0; index < memory.size(); ++index) {
-        const auto& [label, value] = memory[index];
+        const auto& label = memory[index].label;
+        const auto& value = memory[index].value;
         const auto width = ImGui::CalcTextSize(label.c_str()).x + spacing + ImGui::CalcTextSize(value.c_str()).x;
         if (wide && index && ImGui::GetItemRectMax().x + 2 * spacing + width <= right) ImGui::SameLine(0, 2 * spacing);
         ImGui::BeginGroup();
@@ -212,7 +235,7 @@ bool Provider::draw_models() {
     ImGui::BeginDisabled(!broker_.ready() || identify_ticket_);
     const bool paired = begin_paired_fields("model-selection");
     if (paired) ImGui::TableNextColumn();
-    settings_label("model");
+    settings_label("model", "model_selection_help");
     if (paired) {
         ImGui::TableNextColumn();
         settings_label("quantization", "quantization_tooltip");
@@ -234,7 +257,7 @@ bool Provider::draw_models() {
     if (paired) ImGui::TableNextColumn();
     else settings_label("quantization", "quantization_tooltip");
     const auto quantizations = selected_id_ == fluid_mini_id ? std::vector<const char*>{"Q2_K/Q4_K"} :
-        std::vector<const char*>{"Q4_K_M", "Q6_K", "Q8_0"};
+        std::vector<const char*>{selected_id_ == fluid_pro_id ? "Q4_K" : "Q4_K_M", "Q6_K", "Q8_0"};
     for (const char* quant : quantizations) {
         const bool available = std::any_of(catalog_.begin(), catalog_.end(), [&](const Json& entry) {
             return entry.at("id") == selected_id_ && entry.at("quant") == quant;
@@ -308,18 +331,16 @@ bool Provider::draw_models() {
         ImGui::ProgressBar(download_total_ ? float(double(downloaded_) / double(download_total_)) : 0.f);
         if (ImGui::Button(ui_label("cancel_transfer")))
             engine_.send({{"type", "cancel_file"}, {"ticket", download_ticket_.id}});
-    } else if (download_state_ == "ok") {
-        ImGui::TextUnformatted(tr("download_verified"));
     } else if (download_state_ == "cancelled") {
-        ImGui::TextUnformatted(status_label(XSL_CANCELLED));
+        wrapped_text(TextTone::muted, status_label(XSL_CANCELLED));
     } else if (download_state_ == "exists") {
-        ImGui::TextWrapped("%s", tr("model_filename_conflict"));
+        wrapped_text(TextTone::error, tr("model_filename_conflict"));
     } else if (!download_state_.empty()) {
-        ImGui::TextWrapped("%s", tr("could_not_install_the_download"));
+        wrapped_text(TextTone::error, tr("could_not_install_the_download"));
     }
-    if (catalog_error_) ImGui::TextWrapped("%s", tr("invalid_model_catalog"));
-    if (model_error_) ImGui::TextWrapped("%s", status_label(XSL_MODEL_UNAVAILABLE));
-    if (profile_recovered_) ImGui::TextWrapped("%s", tr("restored_the_last_working_model"));
+    if (catalog_error_) wrapped_text(TextTone::error, tr("invalid_model_catalog"));
+    if (model_error_) wrapped_text(TextTone::error, status_label(XSL_MODEL_UNAVAILABLE));
+    if (profile_recovered_) wrapped_text(TextTone::warning, tr("restored_the_last_working_model"));
 
     return draw_model_memory();
 }
@@ -335,7 +356,8 @@ void Provider::draw_models_folder() {
     ImGui::EndDisabled();
     if (!active_path.empty() && folder_draft_ != active_path) {
         window_.include_glyphs(active_path);
-        ImGui::TextWrapped("%s · %s", tr("active_models_folder"), active_path.c_str());
+        const auto text = std::string(tr("active_models_folder")) + " · " + active_path;
+        wrapped_text(TextTone::muted, text.c_str());
     }
     ImGui::BeginDisabled(unavailable);
     ImGui::BeginDisabled(downloading);
@@ -355,26 +377,32 @@ void Provider::draw_models_folder() {
     ImGui::EndDisabled();
     if (scan_ticket_ || browse_ticket_)
         ImGui::TextDisabled("%s", tr("models_folder_pending"));
-    if (scan_truncated_) ImGui::TextWrapped("%s", tr("model_scan_truncated"));
-    if (scan_error_) ImGui::TextWrapped("%s", tr("could_not_scan_the_models_folder"));
-    if (folder_picker_failed_) ImGui::TextWrapped("%s", tr("could_not_open_the_folder_picker"));
+    if (scan_truncated_) wrapped_text(TextTone::warning, tr("model_scan_truncated"));
+    if (scan_error_) wrapped_text(TextTone::error, tr("could_not_scan_the_models_folder"));
+    if (folder_picker_failed_) wrapped_text(TextTone::error, tr("could_not_open_the_folder_picker"));
     if (broker_.ready() && !scan_ticket_ && !browse_ticket_ && !scan_error_ && !folder_picker_failed_ &&
         std::none_of(models_.begin(), models_.end(), [](const Json& model) { return usable_model(model); }))
-        ImGui::TextWrapped("%s", tr("no_compatible_models_found"));
+        wrapped_text(TextTone::muted, tr("no_compatible_models_found"));
     const bool incompatible = std::any_of(models_.begin(), models_.end(), [](const Json& model) {
         return !usable_model(model);
     });
-    if (incompatible && ImGui::TreeNode(ui_label("incompatible_files"))) {
-        for (const auto& model : models_) {
-            if (usable_model(model)) continue;
-            const auto path = fs::u8path(model.at("path").get<std::string>()).filename().u8string();
-            if (model.value("state", "") == "corrupt")
-                ImGui::TextWrapped("%s · %s", path.c_str(), tr("corrupt_model_file"));
-            else
-                ImGui::TextWrapped("%s", path.c_str());
+    if (!incompatible) return;
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0, 0, 0, 0));
+    const bool show_incompatible = ImGui::TreeNode(ui_label("incompatible_files"));
+    ImGui::PopStyleColor(2);
+    if (!show_incompatible) return;
+    for (const auto& model : models_) {
+        if (usable_model(model)) continue;
+        const auto path = fs::u8path(model.at("path").get<std::string>()).filename().u8string();
+        if (model.value("state", "") == "corrupt") {
+            const auto text = path + " · " + tr("corrupt_model_file");
+            wrapped_text(TextTone::error, text.c_str());
+        } else {
+            wrapped_text(TextTone::muted, path.c_str());
         }
-        ImGui::TreePop();
     }
+    ImGui::TreePop();
 }
 
 bool Provider::draw_recognition_settings() {
@@ -414,7 +442,7 @@ bool Provider::draw_recognition_settings() {
         }
     }
     if (active.supports_vocabulary()) {
-        bool enabled = preferences_settings_.vocabulary_enabled.value_or(!active.moonshine_small());
+        bool enabled = preferences_settings_.vocabulary_enabled;
         const bool has_weight = active.supports_vocabulary_weight();
         const auto& style = ImGui::GetStyle();
         const auto spacing = style.ItemSpacing.x;
@@ -449,7 +477,7 @@ bool Provider::draw_recognition_settings() {
             if (paired) ImGui::TableNextColumn();
             ImGui::BeginDisabled(!enabled);
             if (!paired) settings_label("vocabulary_weight", "vocabulary_weight_help");
-            float weight = preferences_settings_.vocabulary_weight < 0.0f ? (active.moonshine_small() ? 2.0f : 3.0f) :
+            float weight = preferences_settings_.vocabulary_weight < 0.0f ? 3.0f :
                 preferences_settings_.vocabulary_weight;
             const auto reserved = button_width + spacing;
             ImGui::SetNextItemWidth(-reserved);

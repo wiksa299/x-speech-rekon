@@ -33,10 +33,15 @@ cmake "-DPLUGIN_DIR=$plugin" -P "$(dirname "$0")/check-locales.cmake"
 "$verifier" --engine "$engine" --probe-microphone "$plugin/test-en.wav"
 
 # Hosted macOS VMs validate the package and CPU path. Metal inference needs a physical Mac.
-profile=moonshine-streaming-small/Q8_0
 mkdir "$temporary/models"
-"$verifier" --engine "$engine" --catalog "$plugin/catalog.json" --models "$temporary/models" \
-    --profile "$profile" --fetch --wav "$plugin/test-en.wav" --compute cpu
+for profile in nemotron-3.5-asr-streaming-0.6b/Q6_K parakeet-tdt_ctc-110m/Q6_K gigaam-v4-e2e-rnnt/Q6_K; do
+    set --
+    if [ "$profile" = gigaam-v4-e2e-rnnt/Q6_K ]; then
+        set -- --beam 3 --expect-ranked
+    fi
+    "$verifier" --engine "$engine" --catalog "$plugin/catalog.json" --models "$temporary/models" \
+        --profile "$profile" --fetch --wav "$plugin/test-en.wav" --compute cpu "$@"
+done
 
 mkdir -p dist
 mv -- "$temporary/$name.zip" "dist/$name.zip"

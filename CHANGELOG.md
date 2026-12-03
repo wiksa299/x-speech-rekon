@@ -2,13 +2,25 @@
 
 ## Unreleased
 
+- Add Parakeet 110M and GigaAM v4 in Q4_K_M, Q6_K and Q8_0, with adjustable lexical bias and up to four ranked hypotheses.
+- Offer the normal-mode CrispASR Q4_K for Fluid Speech Pro.
+- Offer a CPU memory setting for Parakeet and Nemotron that keeps compatible weights in F16 and reloads the model automatically according to its load policy.
+- Apply the configured CPU thread count during Parakeet audio feature extraction.
+- Disable GigaAM's CPU keep-warm thread by default on Vulkan.
+- Show the model's local availability after download and retain feedback for transfer failures and cancellations.
+- Remove Moonshine Small Streaming. Parakeet 110M is the lightweight English option, and Nemotron 3.5 Streaming provides early decoding.
+- Use upstream transcribe.cpp pointwise kernels for compact Fluid models and reduce work in the GigaAM beam decoder.
+- Use grey for secondary information and confirmations, amber for warnings and recovery notices, and red for failed actions.
 - Route live microphone monitoring through X-Plane. Prefer Radio when it uses a separate device and offer Main audio as an explicit choice.
+- Match the monitoring decode buffer to the selected FMOD mixer's block duration and rebuffer after capture gaps to prevent repeated short interruptions.
+- Play microphone monitoring at the capture sample rate and resample a separate copy for speech recognition.
 - Align the lexical bias and weight controls, inset scrollable tabs, and refine Activity cards and the subscribers menu.
+- Round all four corners of the scrollbar track in scrollable tabs and keep an eight-unit gap between the content and the visible track.
 - Treat a silent capture as a neutral result and keep it out of the incident log.
 - Retry the latest microphone preparation settings if the engine queue is full. Keep the confirmed model state until unloading completes, and recover if the engine stops responding.
 - Reuse Activity rendering slots and retain each request's expanded state while it remains in the history.
 - Keep progressing model downloads alive and reuse unchanged Fluid model verifications across scans.
-- Reapply the bundled transcribe.cpp patches when either patch changes and verify the content of the English reference transcription in the real-model test.
+- Reapply the bundled transcribe.cpp patches whenever a patch changes and verify the content of the English reference transcription in the real-model test.
 - Use macOS system fonts for Chinese, Japanese and Korean text.
 
 - Give Microphone its own tab with the guided input check, playback, monitoring and in-flight indicator settings.

@@ -41,7 +41,9 @@ std::string plugin_string(int id, bool signature) {
 
 Provider::Provider() : root_(plugin_root()), preferences_(preferences_path()),
     writer_(preferences_, engine_path(root_)),
-    engine_(engine_path(root_), [&](uint64_t session, std::string_view pcm) { monitor_.offer(session, pcm); }),
+    engine_(engine_path(root_), [&](uint64_t session, uint32_t rate, std::string_view pcm) {
+        monitor_.offer(session, rate, pcm);
+    }),
     broker_([&](const Json& command) { return send_engine_command(command); },
             [&](const Delivery& delivery) { pending_events_.push_back(delivery); }),
     window_([&] { draw(); }, 720, 610, root_ / "NotoSans-Regular.ttf", xplm_WindowDecorationRoundRectangle, true, 480) {
@@ -89,7 +91,7 @@ bool Provider::send_engine_command(const Json& command) {
     auto capture = command;
     const auto session = command.at("session").get<uint64_t>();
     const auto low_latency = command.value("low_latency_monitoring", false);
-    const auto* route = monitor_.start(session, broker_.settings().monitor_radio, low_latency);
+    const auto* route = monitor_.arm(session, broker_.settings().monitor_radio, low_latency);
     capture["sidetone"] = false;
     capture["stream_monitor"] = route != nullptr;
     if (!engine_.send(capture)) {
@@ -296,6 +298,7 @@ bool Provider::receive_engine() {
         compute_devices_ = std::move(update.hello->devices);
         engine_status_ = XSL_OK;
         engine_failure_ = nullptr;
+        manually_restarting_ = false;
         broker_.engine_online(update.hello->received);
         scan();
         if (window_.visible()) engine_.send({{"type", "microphones"}});
@@ -345,7 +348,7 @@ float Provider::tick() {
         }
     }
     const bool failed = receive_engine();
-    if (monitor_.session() && !monitor_.playing()) audio_bank_unloading();
+    if (monitor_.session() && !monitor_.advance()) audio_bank_unloading();
     broker_.tick(now);
     maintain_preferences(now);
     const bool recover = recovery_pending_ || protocol_fault_ || failed || broker_.restart_due(now);
@@ -408,7 +411,7 @@ void Provider::start_test(TestSource source, std::string wav) {
             if (settings.language == "en-US") file = "test-en.wav";
             if (settings.language == "fr-FR") file = "test-fr.wav";
             if (settings.language == "es-ES") file = "test-es.wav";
-        } else if (settings.profile.english_only()) {
+        } else if (settings.profile.english_only() || settings.profile.id == gigaam_v4_id) {
             file = "test-en.wav";
         }
         wav = (root_ / file).u8string();

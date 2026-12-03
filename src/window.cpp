@@ -66,6 +66,23 @@ private:
 };
 }
 
+ImVec4 text_color(TextTone tone) {
+    switch (tone) {
+    case TextTone::muted: return ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    case TextTone::success: return green_text;
+    case TextTone::warning: return amber_text;
+    case TextTone::error: return red_text;
+    case TextTone::normal: return ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    }
+    return ImGui::GetStyleColorVec4(ImGuiCol_Text);
+}
+
+void wrapped_text(TextTone tone, const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, text_color(tone));
+    ImGui::TextWrapped("%s", text);
+    ImGui::PopStyleColor();
+}
+
 void push_settings_style() {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12, 14});
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {10, 6});
@@ -86,12 +103,30 @@ void pop_settings_style() {
     ImGui::PopStyleVar(4);
 }
 
-void inset_scroll_content() {
-    auto* page = ImGui::GetCurrentWindow();
-    if (!page->ScrollbarY || ImGui::GetContentRegionAvail().x <= 8.f) return;
-    // Keep ImGui's scrollbar geometry and inset only the content region.
-    page->WorkRect.Max.x -= 8.f;
-    page->ContentRegionRect.Max.x -= 8.f;
+bool begin_scroll_page(const char* id) {
+    auto* parent_draw = ImGui::GetWindowDrawList();
+    const auto track_color = ImGui::GetColorU32(ImGuiCol_ScrollbarBg);
+    // ImGui can draw child decorations in the parent. Layer the track below the native grab.
+    parent_draw->ChannelsSplit(2);
+    parent_draw->ChannelsSetCurrent(1);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32(0, 0, 0, 0));
+    const bool visible = ImGui::BeginChild(id, {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleColor();
+    auto& page = *ImGui::GetCurrentWindow();
+    if (visible && page.ScrollbarY) {
+        parent_draw->ChannelsSetCurrent(0);
+        const auto track = ImGui::GetWindowScrollbarRect(&page, ImGuiAxis_Y);
+        const float radius = std::min({5.f, track.GetWidth() * .5f, track.GetHeight() * .5f});
+        parent_draw->AddRectFilled(track.Min, track.Max, track_color, radius);
+        constexpr float scrollbar_gap = 8.f;
+        if (ImGui::GetContentRegionAvail().x > scrollbar_gap) {
+            page.WorkRect.Max.x -= scrollbar_gap;
+            page.ParentWorkRect.Max.x -= scrollbar_gap;
+            page.ContentRegionRect.Max.x -= scrollbar_gap;
+        }
+    }
+    parent_draw->ChannelsMerge();
+    return visible;
 }
 
 Window::Window(std::function<void()> draw, int width, int height, const std::filesystem::path& fallback_font,
@@ -342,7 +377,7 @@ void Window::draw_clipboard_notice() {
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoInputs;
     if (ImGui::Begin("##clipboard-notice", nullptr, flags)) {
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::clamp(size.x - 56.f, 1.f, 360.f));
-        ImGui::TextUnformatted(tr(clipboard_notice_));
+        wrapped_text(TextTone::error, tr(clipboard_notice_));
         ImGui::PopTextWrapPos();
     }
     ImGui::End();

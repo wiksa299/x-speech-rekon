@@ -1,0 +1,97 @@
+diff --git a/include/transcribe/listen.h b/include/transcribe/listen.h
+--- a/include/transcribe/listen.h
++++ b/include/transcribe/listen.h
+@@ -20,6 +20,11 @@
+ 
+ TRANSCRIBE_API void transcribe_listen_decode_params_init(struct transcribe_listen_decode_params * params);
+ 
++/* Load normally, optionally retaining compatible Conformer pointwise weights in F16 on CPU. */
++TRANSCRIBE_API transcribe_status transcribe_listen_model_load_file(
++    const char * path, const struct transcribe_model_load_params * params, bool keep_pointwise_weights_f16,
++    struct transcribe_model ** out_model);
++
+ /* Estimate GPU memory allocated by this process on the given device. */
+ TRANSCRIBE_API bool transcribe_listen_gpu_memory(transcribe_device_t device, uint64_t * bytes, bool * shared);
+ 
+diff --git a/src/transcribe-loader.h b/src/transcribe-loader.h
+--- a/src/transcribe-loader.h
++++ b/src/transcribe-loader.h
+@@ -21,7 +21,8 @@
+ 
+ class Loader {
+   public:
+-    Loader() = default;
++    explicit Loader(bool keep_pointwise_weights_f16 = false)
++        : keep_pointwise_weights_f16_(keep_pointwise_weights_f16) {}
+     ~Loader();
+ 
+     // Non-copyable; move is not needed (the loader is always either
+@@ -63,6 +64,8 @@
+ 
+     const std::string & variant() const { return variant_; }
+ 
++    bool keep_pointwise_weights_f16() const { return keep_pointwise_weights_f16_; }
++
+     // All scalar-string metadata KVs read on open(), keyed by GGUF key.
+     // Copied onto the model after dispatch and surfaced publicly via
+     // transcribe_model_meta_val_str(). Never affects dispatch.
+@@ -79,6 +82,7 @@
+     gguf_context * release_gguf();
+ 
+   private:
++    const bool     keep_pointwise_weights_f16_;
+     std::string    path_;
+     std::string    arch_;
+     std::string    variant_;
+diff --git a/src/transcribe.cpp b/src/transcribe.cpp
+--- a/src/transcribe.cpp
++++ b/src/transcribe.cpp
+@@ -1019,6 +1019,7 @@
+ 
+ static transcribe_status transcribe_model_load_file_impl(const char *                                path,
+                                                          const struct transcribe_model_load_params * params,
++                                                         bool keep_pointwise_weights_f16,
+                                                          struct transcribe_model **                  out_model) {
+     // Set up ggml's timer before any family's load-timing ggml_time_us() runs
+     // (Windows/MSVC ÷0 otherwise — see ensure_ggml_time_init).
+@@ -1122,7 +1123,7 @@
+     // Header-only GGUF inspection. The Loader is stack-allocated; if
+     // anything below bails before transferring ownership, its destructor
+     // frees the gguf_context on unwind.
+-    transcribe::Loader loader;
++    transcribe::Loader loader(keep_pointwise_weights_f16);
+     if (const transcribe_status st = loader.open(path); st != TRANSCRIBE_OK) {
+         return st;
+     }
+@@ -1287,8 +1288,14 @@
+ extern "C" transcribe_status transcribe_model_load_file(const char *                                path,
+                                                         const struct transcribe_model_load_params * params,
+                                                         struct transcribe_model **                  out_model) {
++    return transcribe_listen_model_load_file(path, params, false, out_model);
++}
++
++extern "C" transcribe_status transcribe_listen_model_load_file(
++    const char * path, const struct transcribe_model_load_params * params, bool keep_pointwise_weights_f16,
++    struct transcribe_model ** out_model) {
+     const transcribe_status st = api_guard_status("transcribe_model_load_file", [&] {
+-        const transcribe_status lst = transcribe_model_load_file_impl(path, params, out_model);
++        const transcribe_status lst = transcribe_model_load_file_impl(path, params, keep_pointwise_weights_f16, out_model);
+         return lst == TRANSCRIBE_OK && *out_model != nullptr ? transcribe::resolve_roles(*out_model) : lst;
+     });
+     // Boundary-owned postcondition: failure => *out_model == NULL.
+diff --git a/src/arch/parakeet/model.cpp b/src/arch/parakeet/model.cpp
+--- a/src/arch/parakeet/model.cpp
++++ b/src/arch/parakeet/model.cpp
+@@ -695,8 +695,10 @@
+ 
+     // On CPU primary backend, dequantize conv pointwise weights to F32
+     // (see promote_conv_pw_to_f32_on_cpu). No-op on GPU backends.
+-    if (const transcribe_status st = promote_conv_pw_to_f32_on_cpu(*m); st != TRANSCRIBE_OK) {
+-        return st;
++    if (!loader.keep_pointwise_weights_f16()) {
++        if (const transcribe_status st = promote_conv_pw_to_f32_on_cpu(*m); st != TRANSCRIBE_OK) {
++            return st;
++        }
+     }
+ 
+     // Build the host mirror of the predictor + joint weights (one-shot

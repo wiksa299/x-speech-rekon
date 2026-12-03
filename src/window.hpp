@@ -19,8 +19,16 @@ namespace xsl {
 
 inline constexpr ImGuiChildFlags settings_panel_flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY;
 inline constexpr float control_label_gap = 8.f;
+inline constexpr ImVec4 green_text{0.57f, 0.84f, 0.68f, 1};
+inline constexpr ImVec4 amber_text{0.94f, 0.73f, 0.46f, 1};
+inline constexpr ImVec4 red_text{0.93f, 0.58f, 0.59f, 1};
+
+enum class TextTone { normal, muted, success, warning, error };
+ImVec4 text_color(TextTone tone);
+void wrapped_text(TextTone tone, const char* text);
+
 void push_settings_style();
-void inset_scroll_content();
+bool begin_scroll_page(const char* id);
 void pop_settings_style();
 
 class Window {

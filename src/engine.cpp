@@ -36,7 +36,7 @@ namespace {
 
 AudioInput audio_input(const Json& request) {
     return {request.value("microphone", ""), request.value("sidetone", false),
-            request.value("low_latency_monitoring", false)};
+            request.value("low_latency_monitoring", false), request.value("native_capture", false)};
 }
 
 struct Begin {
@@ -52,7 +52,8 @@ struct Begin {
           beam(std::clamp(request.value("beam_width", 1), 1, int(XSL_MAX_CANDIDATES))),
           boost(std::clamp(request.value("vocabulary_weight", -1.0f), -1.0f, 4.0f)),
           microphone_test(request.value("microphone_test", false)), timings(request.value("diagnostic_timings", false)),
-          early(request.value("early", false)), stream_monitor(request.value("stream_monitor", false)) {
+          early(request.value("early", false)), stream_monitor(request.value("stream_monitor", false)),
+          reduce_cpu_memory(request.value("reduce_cpu_memory", false)) {
         if (microphone_test && !wav.empty()) throw std::invalid_argument("Invalid begin request");
     }
     uint64_t session, generation;
@@ -63,7 +64,7 @@ struct Begin {
     uint32_t gain;
     int cpu_threads, beam;
     float boost;
-    bool microphone_test, timings, early, stream_monitor;
+    bool microphone_test, timings, early, stream_monitor, reduce_cpu_memory;
 };
 
 struct Configure {
@@ -71,11 +72,11 @@ struct Configure {
         : generation(protocol_id(request, "generation")), path(request.value("path", "")),
           sha256(request.value("sha256", "")), compute(request.value("compute", "cpu")),
           model(request.value("model", "")), scratch(fs::u8path(request.value("scratch", ""))),
-          preload(request.value("preload", false)) {}
+          preload(request.value("preload", false)), reduce_cpu_memory(request.value("reduce_cpu_memory", false)) {}
     uint64_t generation;
     std::string path, sha256, compute, model;
     fs::path scratch;
-    bool preload;
+    bool preload, reduce_cpu_memory;
 };
 
 struct Unload { uint64_t generation; };
@@ -294,6 +295,7 @@ private:
         if (value == XSL_MODEL_READY) {
             message["compute"] = actual_compute_;
             message["cpu_fallback"] = requested_compute_ != "cpu" && actual_compute_ == "CPU";
+            message["reduced_cpu_memory"] = reduced_cpu_memory_;
             const auto weights = transcribe_listen_gpu_weight_bytes(model_.get());
             if (weights) message["gpu_weight_bytes"] = weights;
         }
@@ -308,7 +310,7 @@ private:
         model_.reset();
     }
 
-    bool load() {
+    bool load(bool reduce_cpu_memory) {
         if (loaded()) return true;
         if (path_.empty()) return false;
         state(XSL_MODEL_LOADING);
@@ -317,7 +319,8 @@ private:
             return false;
         }
         std::string inference_path = path_;
-        if (Profile{model_id_, {}, {}, {}, {}}.fluid()) {
+        const Profile profile{model_id_, {}, {}, {}, {}};
+        if (profile.fluid()) {
             if (!fluid_weights_.prepare(model_id_, fs::u8path(path_), sha256_, stopping_, scratch_)) {
                 std::cerr << "Could not prepare verified Fluid weights\n";
                 state(XSL_MODEL_MISSING);
@@ -335,14 +338,17 @@ private:
             if (transcribe_model_load_file(inference_path.c_str(), &params, &candidate) == TRANSCRIBE_OK)
                 actual_compute_ = gpu->second.label;
         }
+        reduced_cpu_memory_ = false;
         if (!candidate) {
             params.backend = TRANSCRIBE_BACKEND_CPU;
             params.device = nullptr;
-            if (transcribe_model_load_file(inference_path.c_str(), &params, &candidate) != TRANSCRIBE_OK) {
+            const bool keep_f16 = reduce_cpu_memory && profile.supports_reduced_cpu_memory();
+            if (transcribe_listen_model_load_file(inference_path.c_str(), &params, keep_f16, &candidate) != TRANSCRIBE_OK) {
                 state(XSL_MODEL_MISSING);
                 return false;
             }
             actual_compute_ = "CPU";
+            reduced_cpu_memory_ = keep_f16;
         }
         model_.reset(candidate);
         state(XSL_MODEL_READY);
@@ -350,9 +356,12 @@ private:
     }
 
     void configure(Configure next) {
-        if (!Profile{next.model, {}, {}, {}, {}}.supported()) next.path.clear();
+        const Profile profile{next.model, {}, {}, {}, {}};
+        if (!profile.supported()) next.path.clear();
         const bool new_weights = next.path != path_ || next.sha256 != sha256_ || next.model != model_id_;
-        if (new_weights || next.compute != requested_compute_) unload();
+        const bool memory_changed = loaded() && actual_compute_ == "CPU" && profile.supports_reduced_cpu_memory() &&
+            next.reduce_cpu_memory != reduced_cpu_memory_;
+        if (new_weights || next.compute != requested_compute_ || memory_changed) unload();
         if (new_weights) fluid_weights_.reset();
         scratch_ = std::move(next.scratch);
         path_ = std::move(next.path);
@@ -362,7 +371,7 @@ private:
         generation_ = next.generation;
         if (path_.empty()) state(XSL_MODEL_MISSING);
         else if (loaded()) state(XSL_MODEL_READY);
-        else if (next.preload) load();
+        else if (next.preload) load(next.reduce_cpu_memory);
         else state(XSL_MODEL_UNLOADED);
     }
 
@@ -615,13 +624,13 @@ private:
     void capture_audio(MicrophoneCapture& microphone, Control& control) {
         const auto& request = control.request;
         const float gain = request.input.monitoring ? request.gain / 100.0f : 0.0f;
-        std::function<void(const float*, size_t)> monitor;
+        std::function<void(uint32_t, const float*, size_t)> monitor;
         if (request.stream_monitor && request.gain && !request.microphone_test) {
-            monitor = [&](const float* samples, size_t count) {
+            monitor = [&](uint32_t rate, const float* samples, size_t count) {
                 if (control.released || control.cancelled) return;
                 std::unique_lock lock(output_, std::try_to_lock);
                 if (!lock) return;
-                const Json event{{"type", "monitor_pcm"}, {"session", request.session},
+                const Json event{{"type", "monitor_pcm"}, {"session", request.session}, {"rate", rate},
                                  {"pcm", encode_monitor_pcm(samples, count, request.gain / 100.f)}};
                 std::cout << wire_frame(event) << std::flush;
             };
@@ -674,6 +683,7 @@ private:
     std::unique_ptr<transcribe_model, decltype(&transcribe_model_free)> model_{nullptr, transcribe_model_free};
     std::string path_, sha256_, model_id_;
     std::string requested_compute_ = "cpu", actual_compute_;
+    bool reduced_cpu_memory_ = false;
     uint64_t generation_ = 0;
 };
 
@@ -700,7 +710,7 @@ Json Engine::transcribe(Control& control) {
     const bool diagnostics = request.timings;
     const bool already_loaded = loaded();
     const auto load_started = diagnostics && !already_loaded ? Clock::now() : Clock::time_point{};
-    if (!load()) return error(XSL_MODEL_UNAVAILABLE);
+    if (!load(request.reduce_cpu_memory)) return error(XSL_MODEL_UNAVAILABLE);
     const auto load_ms = diagnostics && !already_loaded ?
         std::chrono::duration<double, std::milli>(Clock::now() - load_started).count() : 0.0;
     if (control.cancelled) return error(XSL_CANCELLED);

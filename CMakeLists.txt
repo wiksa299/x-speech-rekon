@@ -61,8 +61,8 @@ else()
 endif()
 
 FetchContent_Declare(transcribe
-    URL https://codeload.github.com/handy-computer/transcribe.cpp/tar.gz/af4ea6d44ebf23ab6b70b6d698b8bb50d2ec3982
-    URL_HASH SHA256=c68eb505aaaddb16fc14ed25e52e029664322a5fa56167422f3aea3f8e057c8c
+    URL https://codeload.github.com/handy-computer/transcribe.cpp/tar.gz/f88d1ce661eca0d85a7dfb80be8a6c9edb63375f
+    URL_HASH SHA256=a179a821bf37b2f66ce7a0269ed9534c42f6fd5d3ef2e87ec4ce1b8da697a92d
     SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/transcribe-upstream-src"
     SOURCE_SUBDIR xsl-populate-only)
 FetchContent_Declare(json URL https://codeload.github.com/nlohmann/json/tar.gz/55f93686c01528224f448c19128836e7df245f72)
@@ -256,6 +256,8 @@ if(BUILD_TESTING)
         set_target_properties(xsl-native-host PROPERTIES ENABLE_EXPORTS ON CXX_VISIBILITY_PRESET default)
         target_link_libraries(xsl-native-host PRIVATE xsl_core xsl_imgui ${CMAKE_DL_LIBS})
         add_test(NAME resize-grips COMMAND xsl-native-host --resize-grips)
+        add_test(NAME scroll-page COMMAND xsl-native-host --scroll-page)
+        add_test(NAME monitor-output COMMAND xsl-native-host --monitor-output)
         add_test(NAME native-sdk-host COMMAND xsl-native-host
             $<TARGET_FILE:xsl-provider> $<TARGET_FILE:xsl-diagnostic>
             $<TARGET_FILE:xsl-engine> "${PROJECT_SOURCE_DIR}/assets/catalog.json")

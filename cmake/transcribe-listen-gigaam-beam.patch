@@ -1,0 +1,529 @@
+--- a/src/arch/gigaam/decoder.cpp
++++ b/src/arch/gigaam/decoder.cpp
+@@ -29,6 +29,8 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <memory>
++#include <numeric>
+ #include <vector>
+ 
+ namespace transcribe::gigaam {
+@@ -72,8 +74,30 @@
+     return 1.0f / (1.0f + std::exp(-x));
+ }
+ 
++// Independent accumulators allow SIMD in the beam's host-side projections
++// without changing the order of the reference greedy reductions.
++template <typename Product>
++float beam_sum(int width, float initial, const Product & product) {
++    constexpr int lanes = 8;
++    float sums[lanes] = {};
++    int i = 0;
++    for (; i + lanes <= width; i += lanes) {
++        for (int lane = 0; lane < lanes; ++lane) {
++            sums[lane] += product(i + lane);
++        }
++    }
++    for (float sum : sums) {
++        initial += sum;
++    }
++    for (; i < width; ++i) {
++        initial += product(i);
++    }
++    return initial;
++}
++
+ // y = W @ x + b, where W is [out, in] row-major (numpy shape), x is
+ // [in], b is [out]. b may be nullptr to skip the add.
++template <bool beam = false>
+ void matvec_add(const float * W, const float * b, const float * x, int out, int in_dim, float * y) {
+ #if TRANSCRIBE_HAS_BLAS
+     if (b != nullptr) {
+@@ -86,8 +110,12 @@
+     for (int i = 0; i < out; ++i) {
+         float         acc = (b != nullptr) ? b[i] : 0.0f;
+         const float * row = W + static_cast<size_t>(i) * in_dim;
+-        for (int j = 0; j < in_dim; ++j) {
+-            acc += row[j] * x[j];
++        if constexpr (beam) {
++            acc = beam_sum(in_dim, acc, [&](int j) { return row[j] * x[j]; });
++        } else {
++            for (int j = 0; j < in_dim; ++j) {
++                acc += row[j] * x[j];
++            }
+         }
+         y[i] = acc;
+     }
+@@ -135,6 +163,7 @@
+ //   Wh:     [4*pred_hidden, pred_hidden]
+ //   b:      [4*pred_hidden] (already collapsed bias_ih + bias_hh)
+ // Gate order is PyTorch (i, f, g, o), each block size `pred_hidden`.
++template <bool beam = false>
+ static void lstm_step(const float * x,
+                       const float * h_prev,
+                       const float * c_prev,
+@@ -155,8 +184,12 @@
+         float         acc    = b[i];
+         const float * wx_row = Wx + static_cast<size_t>(i) * H;
+         const float * wh_row = Wh + static_cast<size_t>(i) * H;
+-        for (int j = 0; j < H; ++j) {
+-            acc += wx_row[j] * x[j] + wh_row[j] * h_prev[j];
++        if constexpr (beam) {
++            acc = beam_sum(H, acc, [&](int j) { return wx_row[j] * x[j] + wh_row[j] * h_prev[j]; });
++        } else {
++            for (int j = 0; j < H; ++j) {
++                acc += wx_row[j] * x[j] + wh_row[j] * h_prev[j];
++            }
+         }
+         scratch_gates[i] = acc;
+     }
+@@ -287,6 +320,36 @@
+     return static_cast<int>(std::max_element(scores, scores + blank) - scores);
+ }
+ 
++template <bool beam = false>
++static std::vector<float> project_encoder(const HostDecoderWeights & host, const GigaamHParams & hp,
++                                          const float * encoded, int T_enc) {
++    const int enc_d = hp.enc_d_model;
++    const int joint_h = hp.joint_hidden;
++    // Precompute encoder projection for every frame in one BLAS sgemm
++    // (or a fallback loop). The joint's enc_w @ f_t + enc_b is independent
++    // of decode state, so hoisting it out of the inner loop eliminates
++    // O(iters) redundant matvecs and gives BLAS a single large matrix.
++    std::vector<float> enc_proj_all(static_cast<size_t>(T_enc) * static_cast<size_t>(joint_h));
++#if TRANSCRIBE_HAS_BLAS
++    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, T_enc, joint_h, enc_d, 1.0f, encoded, enc_d,
++                host.joint_enc_w.data(), enc_d, 0.0f, enc_proj_all.data(), joint_h);
++#else
++    for (int t = 0; t < T_enc; ++t) {
++        const float * frame = encoded + static_cast<size_t>(t) * enc_d;
++        float *       proj  = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
++        matvec_add<beam>(host.joint_enc_w.data(), nullptr, frame, joint_h, enc_d, proj);
++    }
++#endif
++    for (int t = 0; t < T_enc; ++t) {
++        float * proj = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
++        for (int j = 0; j < joint_h; ++j) {
++            proj[j] += host.joint_enc_b[j];
++        }
++    }
++
++    return enc_proj_all;
++}
++
+ // Run RNN-T greedy decode against the encoder output. `encoded` is a
+ // host-side buffer laid out [T_enc * d_model] in T-major order (each
+ // contiguous d_model-sized chunk is one time step's encoder vector) —
+@@ -306,32 +369,11 @@
+     out_frames.clear();
+ 
+     const int H        = hp.pred_hidden;
+-    const int enc_d    = hp.enc_d_model;
+     const int joint_h  = hp.joint_hidden;
+     const int n_class  = hp.joint_n_classes;
+     const int blank_id = n_class - 1;
+ 
+-    // Precompute encoder projection for every frame in one BLAS sgemm
+-    // (or a fallback loop). The joint's enc_w @ f_t + enc_b is independent
+-    // of decode state, so hoisting it out of the inner loop eliminates
+-    // O(iters) redundant matvecs and gives BLAS a single large matrix.
+-    std::vector<float> enc_proj_all(static_cast<size_t>(T_enc) * static_cast<size_t>(joint_h));
+-#if TRANSCRIBE_HAS_BLAS
+-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, T_enc, joint_h, enc_d, 1.0f, encoded, enc_d,
+-                host.joint_enc_w.data(), enc_d, 0.0f, enc_proj_all.data(), joint_h);
+-#else
+-    for (int t = 0; t < T_enc; ++t) {
+-        const float * frame = encoded + static_cast<size_t>(t) * enc_d;
+-        float *       proj  = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
+-        matvec_add(host.joint_enc_w.data(), nullptr, frame, joint_h, enc_d, proj);
+-    }
+-#endif
+-    for (int t = 0; t < T_enc; ++t) {
+-        float * proj = enc_proj_all.data() + static_cast<size_t>(t) * joint_h;
+-        for (int j = 0; j < joint_h; ++j) {
+-            proj[j] += host.joint_enc_b[j];
+-        }
+-    }
++    auto enc_proj_all = project_encoder(host, hp, encoded, T_enc);
+ 
+     std::vector<float> h_cur(H, 0.0f);
+     std::vector<float> c_cur(H, 0.0f);
+@@ -442,6 +484,229 @@
+     return TRANSCRIBE_OK;
+ }
+ 
++namespace {
++
++struct BeamPredictor {
++    std::vector<float> hidden;
++    std::vector<float> cell;
++    std::vector<float> joint;
++};
++
++struct BeamPath {
++    RnntHypothesis hypothesis;
++    std::shared_ptr<const BeamPredictor> predictor;
++    double score = 0.0;
++    double alignment_score = 0.0;
++    int phrase_state = PhraseBoost::root;
++    bool predictor_ready = false;
++};
++
++struct BeamEmission {
++    const BeamPath * parent;
++    int token;
++    double increment;
++    double score;
++};
++
++bool better_emission(const BeamEmission & left, const BeamEmission & right) {
++    if (left.score != right.score) {
++        return left.score > right.score;
++    }
++    const auto & a = left.parent->hypothesis.tokens;
++    const auto & b = right.parent->hypothesis.tokens;
++    for (size_t i = 0; i <= std::min(a.size(), b.size()); ++i) {
++        const int x = i == a.size() ? left.token : a[i];
++        const int y = i == b.size() ? right.token : b[i];
++        if (x != y) {
++            return x < y;
++        }
++    }
++    return a.size() < b.size();
++}
++
++bool better_path(const BeamPath & left, const BeamPath & right) {
++    if (left.score != right.score) {
++        return left.score > right.score;
++    }
++    return left.hypothesis.tokens < right.hypothesis.tokens;
++}
++
++double log_sum_exp(const float * values, int n) {
++    const double peak = *std::max_element(values, values + n);
++    double sum = 0.0;
++    for (int i = 0; i < n; ++i) {
++        sum += std::exp(values[i] - peak);
++    }
++    return peak + std::log(sum);
++}
++
++double log_add(double left, double right) {
++    const double peak = std::max(left, right);
++    return peak + std::log1p(std::exp(std::min(left, right) - peak));
++}
++
++// Both paths have consumed the same number of frames. Sum their probabilities
++// and retain the timestamps of the stronger individual alignment.
++void merge_path(std::vector<BeamPath> & paths, BeamPath candidate) {
++    const auto same_prefix = [&](const BeamPath & path) {
++        return path.hypothesis.tokens == candidate.hypothesis.tokens;
++    };
++    auto existing = std::find_if(paths.begin(), paths.end(), same_prefix);
++    if (existing == paths.end()) {
++        paths.push_back(std::move(candidate));
++        return;
++    }
++    const double score = log_add(existing->score, candidate.score);
++    if (candidate.alignment_score > existing->alignment_score) {
++        *existing = std::move(candidate);
++    }
++    existing->score = score;
++}
++
++void prune_paths(std::vector<BeamPath> & paths, size_t width) {
++    std::sort(paths.begin(), paths.end(), better_path);
++    if (paths.size() > width) {
++        paths.resize(width);
++    }
++}
++
++void prepare_predictor(BeamPath & path, const HostDecoderWeights & host, int hidden, int joint,
++                       const float * zeros, float * gates) {
++    if (path.predictor_ready) {
++        return;
++    }
++    auto next = std::make_shared<BeamPredictor>();
++    next->hidden.resize(hidden);
++    next->cell.resize(hidden);
++    next->joint.resize(joint);
++    const auto * previous = path.predictor.get();
++    const float * input = previous ?
++        host.pred_embed.data() + static_cast<size_t>(path.hypothesis.tokens.back()) * hidden : zeros;
++    lstm_step<true>(input, previous ? previous->hidden.data() : zeros, previous ? previous->cell.data() : zeros,
++              host.lstm_Wx[0].data(), host.lstm_Wh[0].data(), host.lstm_b[0].data(), hidden,
++              next->hidden.data(), next->cell.data(), gates);
++    matvec_add<true>(host.joint_pred_w.data(), host.joint_pred_b.data(), next->hidden.data(), joint, hidden,
++               next->joint.data());
++    path.predictor = std::move(next);
++    path.predictor_ready = true;
++}
++
++}  // namespace
++
++transcribe_status decode_rnnt_beam(transcribe_session & session, const HostDecoderWeights & host,
++                                  const GigaamHParams & hp, const float * encoded, int T_enc,
++                                  int max_symbols_per_step, int width, const PhraseBoost * boost,
++                                  std::vector<RnntHypothesis> & hypotheses) {
++    hypotheses.clear();
++    if (!encoded || T_enc <= 0 || hp.joint_n_classes < 2 || width < 2 || width > 4 || max_symbols_per_step <= 0) {
++        return TRANSCRIBE_ERR_INVALID_ARG;
++    }
++
++    const int hidden = hp.pred_hidden;
++    const int joint = hp.joint_hidden;
++    const int n_class = hp.joint_n_classes;
++    const int blank = n_class - 1;
++    const auto encoder_projection = project_encoder<true>(host, hp, encoded, T_enc);
++
++    std::vector<float> zeros(hidden, 0.0f);
++    std::vector<float> gates(4 * hidden);
++    std::vector<float> joined(joint);
++    std::vector<float> logits(n_class);
++    std::vector<int> ranked(blank);
++    std::iota(ranked.begin(), ranked.end(), 0);
++
++    const size_t beam_width = static_cast<size_t>(width);
++    const size_t token_width = std::min(beam_width, ranked.size());
++    const double pruning_margin = std::log(static_cast<double>(width));
++    std::vector<BeamPath> active(1);
++    std::vector<BeamPath> completed;
++    std::vector<BeamPath> extended;
++    std::vector<BeamEmission> emissions;
++    emissions.reserve(beam_width * token_width);
++    for (int frame = 0; frame < T_enc; ++frame) {
++        if (session.poll_abort()) {
++            return TRANSCRIBE_ERR_ABORTED;
++        }
++        const float * encoder = encoder_projection.data() + static_cast<size_t>(frame) * joint;
++        completed.clear();
++        for (int depth = 0; depth <= max_symbols_per_step && !active.empty(); ++depth) {
++            emissions.clear();
++            for (auto & path : active) {
++                prepare_predictor(path, host, hidden, joint, zeros.data(), gates.data());
++                for (int j = 0; j < joint; ++j) {
++                    joined[j] = std::max(0.0f, encoder[j] + path.predictor->joint[j]);
++                }
++                matvec_add<true>(host.joint_out_w.data(), host.joint_out_b.data(), joined.data(), n_class, joint,
++                           logits.data());
++
++                const double speech_mass = log_sum_exp(logits.data(), blank);
++                const double normalizer = log_add(speech_mass, logits[blank]);
++                const double blank_score = logits[blank] - normalizer;
++                auto advance = path;
++                advance.score += blank_score;
++                advance.alignment_score += blank_score;
++                merge_path(completed, std::move(advance));
++                if (depth == max_symbols_per_step) {
++                    continue;
++                }
++
++                // Preserve the probability of advancing time. The vocabulary
++                // redistributes the speech mass among non-blank tokens only.
++                double speech_adjustment = -normalizer;
++                if (boost) {
++                    const bool adjusted = boost->apply(path.phrase_state, logits.data(), blank, -1);
++                    const double biased_mass = adjusted ? log_sum_exp(logits.data(), blank) : speech_mass;
++                    speech_adjustment = speech_mass - normalizer - biased_mass;
++                }
++                const auto better_token = [&](int a, int b) {
++                    return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
++                };
++                std::partial_sort(ranked.begin(), ranked.begin() + token_width, ranked.end(), better_token);
++                for (size_t i = 0; i < token_width; ++i) {
++                    const int token = ranked[i];
++                    const double score = logits[token] + speech_adjustment;
++                    emissions.push_back({ &path, token, score, path.score + score });
++                }
++            }
++
++            // Active prefixes are unique. Appending one token preserves that
++            // uniqueness, so only the retained paths need their histories copied.
++            const auto kept = std::min(beam_width, emissions.size());
++            std::partial_sort(emissions.begin(), emissions.begin() + kept, emissions.end(), better_emission);
++            extended.clear();
++            for (size_t i = 0; i < kept; ++i) {
++                const auto & step = emissions[i];
++                auto emit = *step.parent;
++                emit.hypothesis.tokens.push_back(step.token);
++                emit.hypothesis.frames.push_back(frame);
++                emit.score = step.score;
++                emit.alignment_score += step.increment;
++                emit.predictor_ready = false;
++                if (boost) {
++                    emit.phrase_state = boost->next(emit.phrase_state, step.token);
++                }
++                extended.push_back(std::move(emit));
++            }
++            if (completed.size() >= beam_width && !extended.empty()) {
++                // A label path still needs a blank to finish this frame.
++                // Keep near ties to allow mass from different alignments to merge.
++                auto cutoff = completed.begin() + (beam_width - 1);
++                std::nth_element(completed.begin(), cutoff, completed.end(), better_path);
++                if (extended.front().score < cutoff->score - pruning_margin) {
++                    break;
++                }
++            }
++            active.swap(extended);
++        }
++        prune_paths(completed, beam_width);
++        active.swap(completed);
++    }
++    for (auto & path : active) {
++        hypotheses.push_back(std::move(path.hypothesis));
++    }
++    return hypotheses.empty() ? TRANSCRIBE_ERR_BACKEND : TRANSCRIBE_OK;
++}
++
+ // CTC greedy decode. The 1×1 Conv1d head is a per-frame linear:
+ //   logits[t, :] = ctc_w @ encoded[t, :] + ctc_b
+ // Layout of host.ctc_w after readback: ggml ne=[1, d_model, n_classes]
+--- a/src/arch/gigaam/decoder.h
++++ b/src/arch/gigaam/decoder.h
+@@ -59,6 +59,16 @@
+                                      std::vector<int> &         out_frames,
+                                      const PhraseBoost *        boost = nullptr);
+ 
++struct RnntHypothesis {
++    std::vector<int> tokens;
++    std::vector<int> frames;
++};
++
++transcribe_status decode_rnnt_beam(transcribe_session & session, const HostDecoderWeights & host,
++                                  const GigaamHParams & hp, const float * encoded, int T_enc,
++                                  int max_symbols_per_step, int width, const PhraseBoost * boost,
++                                  std::vector<RnntHypothesis> & hypotheses);
++
+ // CTC greedy decode. `encoded` matches the RNN-T layout
+ // ([T_enc * d_model] T-major). The 1×1 Conv1d head reduces to a
+ // per-frame linear projection (logits = W @ frame + b), followed by
+--- a/src/arch/gigaam/model.cpp
++++ b/src/arch/gigaam/model.cpp
+@@ -536,7 +536,8 @@
+                                       int             T_enc,
+                                       int             d_enc,
+                                       int             utt_index,
+-                                      const PhraseBoost * bias = nullptr) {
++                                      const PhraseBoost * bias = nullptr,
++                                      int width = 1) {
+     const int64_t t_dec_start = ggml_time_us();
+ 
+     // Per-utterance encoder-output dump (single-shot == reference; batched ==
+@@ -554,7 +555,15 @@
+     std::vector<int> tokens;
+     std::vector<int> frames;
+ 
+-    if (gm->hparams.head_kind == HeadKind::RNNT) {
++    std::vector<RnntHypothesis> hypotheses;
++    if (width > 1) {
++        if (auto st = decode_rnnt_beam(*gc, gm->host_decoder, gm->hparams, encoded, T_enc, 10, width, bias,
++                                       hypotheses); st != TRANSCRIBE_OK) {
++            return st;
++        }
++        tokens = std::move(hypotheses.front().tokens);
++        frames = std::move(hypotheses.front().frames);
++    } else if (gm->hparams.head_kind == HeadKind::RNNT) {
+         if (auto st = decode_rnnt_greedy(gm->host_decoder, gm->hparams, encoded, T_enc,
+                                          /*max_symbols=*/10, tokens, frames, bias);
+             st != TRANSCRIBE_OK) {
+@@ -578,6 +587,18 @@
+     }
+ 
+     gc->full_text   = text;
++    for (size_t i = 1; i < hypotheses.size(); ++i) {
++        const auto & ids = hypotheses[i].tokens;
++        auto alternative = gm->tok.decode(ids.data(), static_cast<int>(ids.size()));
++        if (!alternative.empty() && alternative.front() == ' ') {
++            alternative.erase(alternative.begin());
++        }
++        if (!alternative.empty() && alternative != text &&
++            std::find(gc->alternative_texts.begin(), gc->alternative_texts.end(), alternative) ==
++                gc->alternative_texts.end()) {
++            gc->alternative_texts.push_back(std::move(alternative));
++        }
++    }
+     gc->has_result  = true;
+     gc->result_kind = TRANSCRIBE_TIMESTAMPS_TOKEN;
+ 
+@@ -649,6 +670,8 @@
+     const auto boost = build_vocabulary_boost(*gm, params);
+     gc->listen_vocabulary_applied = !boost.empty();
+     const auto * bias = gc->listen_vocabulary_applied ? &boost : nullptr;
++    const auto * options = listen_decode_params(params);
++    const int width = options ? options->beam_width : 1;
+ 
+     // Audio that fits one window runs single-shot. Longer audio is encoded
+     // window by window (plan_windows); each window's kept frames are
+@@ -678,7 +701,7 @@
+                                              static_cast<long long>(gc->enc_host.size()), enc_shape, 2,
+                                              "decoder.rnnt.encoded");
+         }
+-        return decode_and_populate(gc, gm, gc->enc_host.data(), T_enc, D, /*utt_index=*/-1, bias);
++        return decode_and_populate(gc, gm, gc->enc_host.data(), T_enc, D, /*utt_index=*/-1, bias, width);
+     }
+ 
+     const int64_t      t_enc_start = ggml_time_us();
+@@ -729,7 +752,7 @@
+     gc->t_encode_us = ggml_time_us() - t_enc_start;
+     gc->enc_host    = std::move(stitched);
+ 
+-    return decode_and_populate(gc, gm, gc->enc_host.data(), T_total, D, /*utt_index=*/-1, bias);
++    return decode_and_populate(gc, gm, gc->enc_host.data(), T_total, D, /*utt_index=*/-1, bias, width);
+ }
+ 
+ // Offline batch (transcribe_run_batch): B utterances through ONE Conformer
+@@ -977,7 +1000,9 @@
+ }
+ 
+ transcribe_status run_validate(const transcribe_session * session, const transcribe_run_params * params) {
+-    return validate_listen_decode(params, false, has_feature(session->model, TRANSCRIBE_FEATURE_VOCABULARY));
++    const auto * model = static_cast<const GigaamModel *>(session->model);
++    const bool supports_beam = model->variant == "gigaam-v4-e2e-rnnt" && model->hparams.head_kind == HeadKind::RNNT;
++    return validate_listen_decode(params, supports_beam, has_feature(model, TRANSCRIBE_FEATURE_VOCABULARY));
+ }
+ 
+ bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
+--- a/src/transcribe-phrase-boost.cpp
++++ b/src/transcribe-phrase-boost.cpp
+@@ -123,21 +123,26 @@
+     return from.locked - from.earned;
+ }
+ 
+-void PhraseBoost::apply(int state, float * logits, int n, int32_t blank) const {
++bool PhraseBoost::apply(int state, float * logits, int n, int32_t blank) const {
+     const Node & from = nodes_[static_cast<size_t>(state)];
+     const float  base = from.locked - from.earned;
++    bool adjusted = false;
+     if (base != 0.0f) {
+         for (int t = 0; t < n; ++t) {
+             if (t != blank) {
+                 logits[t] += base;
++                adjusted = true;
+             }
+         }
+     }
+     for (const Edge & e : edges_[static_cast<size_t>(state)]) {
+         if (e.token >= 0 && e.token < n && e.token != blank) {
+-            logits[e.token] += e.delta - base;
++            const float adjustment = e.delta - base;
++            logits[e.token] += adjustment;
++            adjusted |= adjustment != 0.0f;
+         }
+     }
++    return adjusted;
+ }
+ 
+ }  // namespace transcribe
+--- a/src/transcribe-phrase-boost.h
++++ b/src/transcribe-phrase-boost.h
+@@ -47,7 +47,8 @@
+ 
+     // Adds to logits[0, n) the score each non-blank token would earn from
+     // `state`. Tokens outside [0, n) in the automaton are ignored.
+-    void apply(int state, float * logits, int n, int32_t blank) const;
++    // Returns whether any nonzero adjustment was applied.
++    bool apply(int state, float * logits, int n, int32_t blank) const;
+ 
+     // The score emitting `token` from `state` earns (what apply adds to it).
+     float delta(int state, int32_t token) const;

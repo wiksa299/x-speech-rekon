@@ -6,7 +6,7 @@ index c2df730c..ff39ef02 100644
  | `0x54535256`   | `VRST` | `STREAM` | `TRANSCRIBE_EXT_KIND_VOXTRAL_REALTIME_STREAM`   | voxtral_realtime | `include/transcribe/voxtral_realtime.h` |
  | `0x54534653`   | `SFST` | `RUN`    | retired in 0.4 (was `TRANSCRIBE_EXT_KIND_SORTFORMER_STREAM`); never reuse | sortformer | - |
  | `0x52444653`   | `SFDR` | `DIARIZE_RUN` | `TRANSCRIBE_EXT_KIND_SORTFORMER_DIARIZE`   | sortformer   | `include/transcribe/sortformer.h` |
-+| `0x444C5358`   | `XSLD` | `RUN`    | `TRANSCRIBE_EXT_KIND_LISTEN_DECODE`              | parakeet, moonshine_streaming | `include/transcribe/listen.h` |
++| `0x444C5358`   | `XSLD` | `RUN`    | `TRANSCRIBE_EXT_KIND_LISTEN_DECODE`              | parakeet, gigaam | `include/transcribe/listen.h` |
 
  Empty rows reserved for future allocations:
 
@@ -146,7 +146,7 @@ index 00000000..8fe47e30
 +extern "C" {
 +#endif
 +
-+/* XSLD: one-shot decoding options for Parakeet and Moonshine Streaming.
++/* XSLD: one-shot decoding options for Parakeet and GigaAM.
 + * Set transcribe_run_params::family to &options.ext. */
 +#define TRANSCRIBE_EXT_KIND_LISTEN_DECODE 0x444C5358u
 +
@@ -166,214 +166,6 @@ index 00000000..8fe47e30
 +#ifdef __cplusplus
 +}
 +#endif
-diff --git a/src/arch/moonshine_streaming/decoder.cpp b/src/arch/moonshine_streaming/decoder.cpp
-index 36619195..9a26b1f9 100644
---- a/src/arch/moonshine_streaming/decoder.cpp
-+++ b/src/arch/moonshine_streaming/decoder.cpp
-@@ -467,7 +467,8 @@ DecoderBuild build_decoder_graph_kv(ggml_context *                    ctx,
-                                     int                               n_past,
-                                     int                               T_enc,
-                                     bool                              skip_log_softmax,
--                                    bool                              use_flash) {
-+                                    bool                              use_flash,
-+                                    bool                              compute_argmax) {
-     DecoderBuild db{};
-
-     if (ctx == nullptr || n_tokens <= 0 || T_enc <= 0) {
-@@ -594,7 +595,7 @@ DecoderBuild build_decoder_graph_kv(ggml_context *                    ctx,
-
-     // Backend argmax over the last position when skipping log_softmax —
-     // every step pass downloads a single int32 instead of full vocab logits.
--    if (skip_log_softmax) {
-+    if (skip_log_softmax && compute_argmax) {
-         ggml_tensor * last_logits = logits;
-         if (n_tokens > 1) {
-             const int64_t vocab     = logits->ne[0];
-diff --git a/src/arch/moonshine_streaming/decoder.h b/src/arch/moonshine_streaming/decoder.h
-index 74640477..5882c1f0 100644
---- a/src/arch/moonshine_streaming/decoder.h
-+++ b/src/arch/moonshine_streaming/decoder.h
-@@ -120,7 +120,8 @@ DecoderBuild build_decoder_graph_kv(ggml_context *                    compute_ct
-                                     int                               n_past,
-                                     int                               T_enc,
-                                     bool                              skip_log_softmax = false,
--                                    bool                              use_flash        = true);
-+                                    bool                              use_flash        = true,
-+                                    bool                              compute_argmax   = true);
-
- // ---------------------------------------------------------------------------
- // Offline batched decode (B utterances). Mirrors src/arch/moonshine, with
-diff --git a/src/arch/moonshine_streaming/model.cpp b/src/arch/moonshine_streaming/model.cpp
-index 04e0c384..101a4a02 100644
---- a/src/arch/moonshine_streaming/model.cpp
-+++ b/src/arch/moonshine_streaming/model.cpp
-@@ -37,6 +37,9 @@
- #include "transcribe-loader.h"
- #include "transcribe-log.h"
- #include "transcribe-meta.h"
-+#include "transcribe-phrase-boost.h"
-+#include "transcribe-prompting.h"
-+#include "transcribe-listen-decode.h"
- #include "transcribe-repetition-guard.h"
- #include "transcribe/moonshine_streaming.h"
- #include "weights.h"
-@@ -260,6 +263,7 @@ transcribe_status load(Loader & loader, const transcribe_model_load_params * par
-     // Publish the advisory window now that the decoder position cap is known
-     // (first point it's available after hparams).
-     m->caps.max_audio_ms = moonshine_streaming_max_audio_ms(m->hparams);
-+    set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY, m->tok.model_type() == "bpe");
-
-     gguf_init_params init_params{};
-     init_params.no_alloc     = true;
-@@ -952,6 +956,52 @@ transcribe_status commit_cross_kv_from_host(MoonshineStreamingSession *
-     return TRANSCRIBE_OK;
- }
-
-+constexpr float k_vocabulary_boost       = 2.0f;
-+constexpr float k_initial_token_fraction = 0.30f;
-+
-+transcribe::PhraseBoost build_vocabulary_boost(const MoonshineStreamingModel & model,
-+                                               const transcribe_run_params *   params) {
-+    transcribe::PhraseBoost boost;
-+    if (params == nullptr || params->n_vocabulary == 0) {
-+        return boost;
-+    }
-+    const float score = transcribe::listen_vocabulary_boost(params, k_vocabulary_boost);
-+    if (score == 0.0f) {
-+        return boost;
-+    }
-+
-+    std::vector<std::string> spellings;
-+    for (const std::string & raw : transcribe::prompting::terms(params)) {
-+        std::string term = transcribe::prompting::strip(raw);
-+        if (term.empty()) {
-+            continue;
-+        }
-+        spellings.push_back(term);
-+        char & initial = term.front();
-+        if (initial >= 'a' && initial <= 'z') {
-+            initial = static_cast<char>(initial - 'a' + 'A');
-+            spellings.push_back(term);
-+        } else if (initial >= 'A' && initial <= 'Z') {
-+            initial = static_cast<char>(initial - 'A' + 'a');
-+            spellings.push_back(term);
-+        }
-+    }
-+
-+    std::vector<std::vector<int32_t>> phrases;
-+    if (model.tok.encode_sentencepiece_bpe_batch(spellings, phrases, true) != TRANSCRIBE_OK) {
-+        return boost;
-+    }
-+    const auto invalid_id = [&](int32_t id) {
-+        return model.tok.is_unknown(id) || model.tok.is_control(id) || id == model.hparams.eos_token_id;
-+    };
-+    phrases.erase(std::remove_if(
-+                      phrases.begin(), phrases.end(),
-+                      [&](const auto & ids) { return ids.empty() || std::any_of(ids.begin(), ids.end(), invalid_id); }),
-+                  phrases.end());
-+    boost.build(phrases, score, score * k_initial_token_fraction);
-+    return boost;
-+}
-+
- // Greedy AR decoder loop. Assumes the cross-attention slots of the
- // kv_cache are already populated (cross_populated == true). Mutates
- // the context result vectors and accumulates wall-clock time into
-@@ -962,8 +1012,6 @@ transcribe_status decode_from_kv_cache(MoonshineStreamingSession *   cc,
-                                        const transcribe_run_params * params,
-                                        bool                          emit_dumps,
-                                        bool                          interim) {
--    (void) params;
--
-     if (cc->poll_abort()) {
-         return TRANSCRIBE_ERR_ABORTED;
-     }
-@@ -1009,6 +1057,10 @@ transcribe_status decode_from_kv_cache(MoonshineStreamingSession *   cc,
-     const int dur_budget = decode_generation_budget(hp, T_enc);
-     const int gen_cap    = (dur_budget > 0 && (max_pos <= 0 || dur_budget < max_pos)) ? dur_budget : max_pos;
-
-+    const auto           boost       = build_vocabulary_boost(*cm, params);
-+    const bool           use_boost   = !boost.empty();
-+    int                  boost_state = transcribe::PhraseBoost::root;
-+    std::vector<float>   logits_host;
-     std::vector<int32_t> generated_ids;
-     int                  next_token = -1;
-     int                  n_past     = 0;
-@@ -1023,7 +1075,7 @@ transcribe_status decode_from_kv_cache(MoonshineStreamingSession *   cc,
-         }
-         const bool   skip_log_softmax = !dump_prompt;
-         DecoderBuild db = build_decoder_graph_kv(cc->compute_ctx, cm->weights, hp, cc->kv_cache, n_tokens, n_past_in,
--                                                 T_enc, skip_log_softmax, cc->decoder_use_flash);
-+                                                 T_enc, skip_log_softmax, cc->decoder_use_flash, !use_boost);
-         if (db.out == nullptr || db.graph == nullptr) {
-             return TRANSCRIBE_ERR_GGUF;
-         }
-@@ -1088,20 +1140,19 @@ transcribe_status decode_from_kv_cache(MoonshineStreamingSession *   cc,
-             ggml_backend_tensor_get(db.argmax_out, &argmax_id, 0, sizeof(int32_t));
-             next_token = argmax_id;
-         } else {
--            const int64_t      vocab_size = db.out->ne[0];
--            const int64_t      last_T     = (ggml_n_dims(db.out) == 1) ? 1 : db.out->ne[1];
--            std::vector<float> logits_host(static_cast<size_t>(vocab_size) * static_cast<size_t>(last_T));
--            ggml_backend_tensor_get(db.out, logits_host.data(), 0, logits_host.size() * sizeof(float));
--            const float * last_logits = logits_host.data() + static_cast<size_t>(last_T - 1) * vocab_size;
--            int           best_idx    = 0;
--            float         best_v      = last_logits[0];
--            for (int j = 1; j < static_cast<int>(vocab_size); ++j) {
--                if (last_logits[j] > best_v) {
--                    best_v   = last_logits[j];
--                    best_idx = j;
--                }
-+            const int    vocab_size = static_cast<int>(db.out->ne[0]);
-+            const size_t row_bytes  = static_cast<size_t>(vocab_size) * sizeof(float);
-+            logits_host.resize(static_cast<size_t>(vocab_size));
-+            ggml_backend_tensor_get(db.out, logits_host.data(), static_cast<size_t>(db.out->ne[1] - 1) * db.out->nb[1],
-+                                    row_bytes);
-+            if (use_boost) {
-+                boost.apply(boost_state, logits_host.data(), vocab_size, eos);
-+            }
-+            next_token =
-+                static_cast<int>(std::max_element(logits_host.begin(), logits_host.end()) - logits_host.begin());
-+            if (use_boost && next_token != eos) {
-+                boost_state = boost.next(boost_state, next_token);
-             }
--            next_token = best_idx;
-         }
-
-         cc->kv_cache.n    = n_past_in + n_tokens;
-@@ -2014,7 +2065,15 @@ void stream_reset(transcribe_session * session) {
-     cc->stream_token_id_history.clear();
- }
-
-+transcribe_status run_validate(const transcribe_session * session, const transcribe_run_params * params) {
-+    return transcribe::validate_listen_decode(params, false,
-+                                             transcribe_model_supports(session->model, TRANSCRIBE_FEATURE_VOCABULARY));
-+}
-+
- bool accepts_ext_kind(const transcribe_model * model, transcribe_ext_slot slot, uint32_t kind) {
-+    if (slot == TRANSCRIBE_EXT_SLOT_RUN) {
-+        return kind == TRANSCRIBE_EXT_KIND_LISTEN_DECODE;
-+    }
-     (void) model;
-     if (slot != TRANSCRIBE_EXT_SLOT_STREAM) {
-         return false;
-@@ -2051,7 +2110,8 @@ transcribe_status run_batch(transcribe_session *          session,
-     const bool primary_is_gpu = cm->plan.primary_kind != transcribe::BackendKind::Cpu &&
-                                 cm->plan.primary_kind != transcribe::BackendKind::Accel &&
-                                 cm->plan.primary_kind != transcribe::BackendKind::Unknown;
--    if (n == 1 || !primary_is_gpu || transcribe::debug::enabled()) {
-+    const bool has_vocabulary = params != nullptr && params->n_vocabulary > 0;
-+    if (n == 1 || !primary_is_gpu || has_vocabulary || transcribe::debug::enabled()) {
-         return run_batch_serial(cc, pcm, n_samples, n, params);
-     }
-
-@@ -2425,6 +2485,7 @@ extern const Arch arch = {
-     /* .stream_finalize  = */ stream_finalize,
-     /* .stream_reset     = */ stream_reset,
-     /* .accepts_ext_kind = */ accepts_ext_kind,
-+    /* .run_validate   = */ run_validate,
- };
-
- }  // namespace transcribe::moonshine_streaming
 diff --git a/src/arch/parakeet/decoder.cpp b/src/arch/parakeet/decoder.cpp
 index d711bf3f..b7bd1e5c 100644
 --- a/src/arch/parakeet/decoder.cpp
@@ -906,39 +698,22 @@ index 9d2fee81..1b0a26dc 100644
 
      // Multitalker bundle scratch: streaming-diarizer AOSC/FIFO state for
 diff --git a/src/arch/parakeet/weights.cpp b/src/arch/parakeet/weights.cpp
-index 4247ec7c..00d857e6 100644
+index 8ebfdea..7b5b216 100644
 --- a/src/arch/parakeet/weights.cpp
 +++ b/src/arch/parakeet/weights.cpp
-@@ -850,15 +850,35 @@ constexpr const char * kTag = kFamilyTag;
-         (slot) = _t;                                                                                           \
-     } while (0)
-
--#define GET_LIN(slot, name, ...)                                                                                 \
--    do {                                                                                                         \
+@@ -854,7 +854,7 @@ constexpr const char * kTag = kFamilyTag;
+ 
+ #define GET_LIN(slot, name, ...)                                                                                 \
+     do {                                                                                                         \
 -        ggml_tensor * _t = transcribe::weights::find_tensor(ctx_meta, (name), { TRANSCRIBE_QUANT_LINEAR_TYPES }, \
--                                                            { __VA_ARGS__ }, kTag);                              \
--        if (_t == nullptr)                                                                                       \
--            return TRANSCRIBE_ERR_GGUF;                                                                          \
--        (slot) = _t;                                                                                             \
-+#define GET_LIN(slot, name, ...)                                                                         \
-+    do {                                                                                                 \
-+        ggml_tensor * _t = transcribe::weights::find_tensor(                                             \
-+            ctx_meta, (name), { TRANSCRIBE_QUANT_LINEAR_TYPES, GGML_TYPE_Q2_K }, { __VA_ARGS__ }, kTag); \
-+        if (_t == nullptr)                                                                               \
-+            return TRANSCRIBE_ERR_GGUF;                                                                  \
-+        (slot) = _t;                                                                                     \
++        ggml_tensor * _t = transcribe::weights::find_tensor(ctx_meta, (name), { TRANSCRIBE_QUANT_LINEAR_TYPES, GGML_TYPE_Q2_K }, \
+                                                             { __VA_ARGS__ }, kTag);                              \
+         if (_t == nullptr)                                                                                       \
+             return TRANSCRIBE_ERR_GGUF;                                                                          \
+@@ -871,6 +871,16 @@ constexpr const char * kTag = kFamilyTag;
+         }                                                           \
      } while (0)
-
-+// Pointwise coefficients may be stored as a packed [input, output] matrix.
-+static ggml_tensor * pointwise(ggml_context * ctx, const char * name, int64_t input, int64_t output) {
-+    auto * tensor = ggml_get_tensor(ctx, name);
-+    if (tensor && ggml_is_quantized(tensor->type)) {
-+        return transcribe::weights::find_tensor(
-+            ctx, name, { GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }, { input, output }, kTag);
-+    }
-+    return transcribe::weights::find_tensor(ctx, name, { TRANSCRIBE_QUANT_CONV_TYPES }, { 1, input, output }, kTag);
-+}
-+
+ 
 +static bool has_fluid_insert(ggml_context * ctx) {
 +    constexpr char prefix[] = "enc.fluid.";
 +    for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
@@ -950,12 +725,12 @@ index 4247ec7c..00d857e6 100644
 +}
 +
  }  // namespace
-
+ 
  transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
-@@ -918,6 +938,22 @@ transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
+@@ -930,6 +940,22 @@ transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
      GET_LIN(weights.pre_encode.out_w, "enc.pre_encode.out.weight", pre_encode_in, d_model);
      GET_F32(weights.pre_encode.out_b, "enc.pre_encode.out.bias", d_model);
-
+ 
 +    if (has_fluid_insert(ctx_meta)) {
 +        if (hp.head_kind != HeadKind::TDT || hp.enc_att_context_style != ParakeetHParams::AttContextStyle::Regular) {
 +            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet: Fluid residual block requires an offline TDT model");
@@ -975,24 +750,6 @@ index 4247ec7c..00d857e6 100644
      // ----- encoder blocks -----
      weights.blocks.assign(hp.enc_n_layers, ParakeetBlock{});
      for (int i = 0; i < hp.enc_n_layers; ++i) {
-@@ -949,9 +985,15 @@ transcribe_status build_parakeet_weights(ggml_context *          ctx_meta,
-         // back to d_model.
-         GET_F32(b.norm_conv_w, lname("enc.blocks.%d.norm_conv.weight", i), d_model);
-         GET_F32(b.norm_conv_b, lname("enc.blocks.%d.norm_conv.bias", i), d_model);
--        GET_CONV(b.conv_pw1_w, lname("enc.blocks.%d.conv.pointwise1.weight", i), 1, d_model, 2 * d_model);
-+        b.conv_pw1_w = pointwise(ctx_meta, lname("enc.blocks.%d.conv.pointwise1.weight", i), d_model, 2 * d_model);
-+        if (b.conv_pw1_w == nullptr) {
-+            return TRANSCRIBE_ERR_GGUF;
-+        }
-         GET_CONV(b.conv_dw_w, lname("enc.blocks.%d.conv.depthwise.weight", i), k, 1, d_model);
--        GET_CONV(b.conv_pw2_w, lname("enc.blocks.%d.conv.pointwise2.weight", i), 1, d_model, d_model);
-+        b.conv_pw2_w = pointwise(ctx_meta, lname("enc.blocks.%d.conv.pointwise2.weight", i), d_model, d_model);
-+        if (b.conv_pw2_w == nullptr) {
-+            return TRANSCRIBE_ERR_GGUF;
-+        }
-         GET_F32(b.conv_bn_w, lname("enc.blocks.%d.conv.bn.weight", i), d_model);
-         GET_F32(b.conv_bn_b, lname("enc.blocks.%d.conv.bn.bias", i), d_model);
-         if (hp.enc_conv_norm_type == ParakeetHParams::ConvNormType::BatchNorm) {
 diff --git a/src/arch/parakeet/weights.h b/src/arch/parakeet/weights.h
 index 885dfea5..1077806e 100644
 --- a/src/arch/parakeet/weights.h
@@ -1024,34 +781,6 @@ index 885dfea5..1077806e 100644
  };
 
  // Walk the canonical tensor list, look up each tensor by name, validate
-diff --git a/src/conformer/conformer.cpp b/src/conformer/conformer.cpp
-index 9b6c2ded..4cca70e4 100644
---- a/src/conformer/conformer.cpp
-+++ b/src/conformer/conformer.cpp
-@@ -367,7 +367,9 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
-     // conv_pad_mask no longer broadcasts and ggml aborts. Force the
-     // batch-aware direct path at B > 1 regardless of backend policy or
-     // TRANSCRIBE_CONV_NO_DIRECT_PW (correctness beats the perf override).
--    const bool direct_pw = policy.direct_pw || B > 1;
-+    const bool packed_pw1 = ggml_is_quantized(b.conv_pw1_w->type);
-+    const bool packed_pw2 = ggml_is_quantized(b.conv_pw2_w->type);
-+    const bool direct_pw  = policy.direct_pw || B > 1 || packed_pw1 || packed_pw2;
-
-     if (direct_pw) {
-         // Pointwise conv 1 as direct mul_mat in [d_model, T, B] layout.
-@@ -377,5 +379,5 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
-         {
--            ggml_tensor * pw1 = ggml_reshape_2d(ctx, b.conv_pw1_w, d_model, 2 * d_model);
-+            ggml_tensor * pw1 = packed_pw1 ? b.conv_pw1_w : ggml_reshape_2d(ctx, b.conv_pw1_w, d_model, 2 * d_model);
-             x                 = ggml_mul_mat(ctx, pw1, x);  // [2*d_model, T, B]
-             if (b.conv_pw1_w->type == GGML_TYPE_F16) {
-                 ggml_prec_set_acc(x, GGML_PREC_F32);
-@@ -530,4 +532,4 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
--        ggml_tensor * pw2 = ggml_reshape_2d(ctx, b.conv_pw2_w, d_model, d_model);
-+        ggml_tensor * pw2 = packed_pw2 ? b.conv_pw2_w : ggml_reshape_2d(ctx, b.conv_pw2_w, d_model, d_model);
-         x                 = ggml_mul_mat(ctx, pw2, x);
-         if (b.conv_pw2_w->type == GGML_TYPE_F16) {
-             ggml_prec_set_acc(x, GGML_PREC_F32);
 diff --git a/src/transcribe-asr.cpp b/src/transcribe-asr.cpp
 index ffbfa0c2..11f699e7 100644
 --- a/src/transcribe-asr.cpp
@@ -1169,45 +898,11 @@ index 8bf79f23..c34612f3 100644
      raw_text.clear();
      detected_language.clear();
      result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
-diff --git a/src/transcribe-phrase-boost.cpp b/src/transcribe-phrase-boost.cpp
-index c1733659..126a19cf 100644
---- a/src/transcribe-phrase-boost.cpp
-+++ b/src/transcribe-phrase-boost.cpp
-@@ -23,6 +23,10 @@ int PhraseBoost::child(int state, int32_t token) const {
- }
-
- void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float score) {
-+    build(phrases, score, 0.0f);
-+}
-+
-+void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float score, float first_token_score) {
-     nodes_.assign(1, Node{});
-     edges_.clear();
-     score_ = score;
-@@ -39,7 +43,7 @@ void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float
-             if (next < 0) {
-                 next = static_cast<int>(nodes_.size());
-                 Node node;
--                node.earned = nodes_[static_cast<size_t>(state)].earned + (state == root ? 0.0f : score);
-+                node.earned = nodes_[static_cast<size_t>(state)].earned + (state == root ? first_token_score : score);
-                 nodes_.push_back(node);
-                 end.push_back(false);
-                 auto & c = nodes_[static_cast<size_t>(state)].children;
 diff --git a/src/transcribe-phrase-boost.h b/src/transcribe-phrase-boost.h
 index 37591179..286fd53f 100644
 --- a/src/transcribe-phrase-boost.h
 +++ b/src/transcribe-phrase-boost.h
-@@ -35,6 +35,9 @@ class PhraseBoost {
-     // model has begun it, and nothing is started for it.
-     void build(const std::vector<std::vector<int32_t>> & phrases, float score);
-
-+    // Optionally apply a smaller initial boost, including single-token terms.
-+    void build(const std::vector<std::vector<int32_t>> & phrases, float score, float first_token_score);
-+
-     bool empty() const { return nodes_.size() <= 1; }
-
-     static constexpr int root = 0;
-@@ -49,6 +52,11 @@ class PhraseBoost {
+@@ -49,6 +49,11 @@ class PhraseBoost {
      // The score emitting `token` from `state` earns (what apply adds to it).
      float delta(int state, int32_t token) const;
 
@@ -1404,3 +1099,14 @@ index 27c8475f..9e7b015a 100644
  extern "C" bool transcribe_backend_available(transcribe_backend_request kind) {
      // Raw read before any enum-typed load (see enum_field_raw): the lambda
      // must not read `kind` as an enum, or an unknown probe value is UB.
+diff --git a/include/transcribe/extensions.h b/include/transcribe/extensions.h
+--- a/include/transcribe/extensions.h
++++ b/include/transcribe/extensions.h
+@@ -16,6 +16,7 @@
+ #include "transcribe.h"
+ #include "transcribe/diarize.h"
+ #include "transcribe/langid.h"
++#include "transcribe/listen.h"
+ #include "transcribe/moonshine_streaming.h"
+ #include "transcribe/parakeet.h"
+ #include "transcribe/sortformer.h"

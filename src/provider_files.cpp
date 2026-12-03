@@ -111,8 +111,10 @@ void Provider::on_file_event(const std::string& type, const Json& message, Clock
     } else if (type == "download" && download_ticket_.matches(ticket) && !download_ticket_.expired(now)) {
         download_ticket_ = {};
         download_state_ = message.value("status", "error");
-        if (download_state_ == "ok") scan();
-        else if (download_state_ != "cancelled") record_incident(XSL_ENGINE_ERROR);
+        if (download_state_ == "ok") {
+            download_state_.clear();
+            scan();
+        } else if (download_state_ != "cancelled") record_incident(XSL_ENGINE_ERROR);
     }
 }
 bool Provider::file_request(FileRequest& pending, Json command, Clock::duration timeout) {

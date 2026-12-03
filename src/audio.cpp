@@ -46,6 +46,8 @@ struct CaptureState {
     const std::atomic<bool>& released;
     const std::atomic<bool>& cancelled;
     float monitor_gain;
+    MonitorRing<float>* monitor = nullptr;
+    uint32_t monitor_rate = 0;
     std::atomic<float> interval_peak{0};
     ma_resampler resampler{};
     bool resampling = false;
@@ -56,6 +58,10 @@ struct CaptureState {
     bool set_rate(ma_uint32 rate) {
         if (resampling) ma_resampler_uninit(&resampler, nullptr);
         resampling = false;
+        if (monitor) {
+            monitor_rate = valid_monitor_rate(rate) ? rate : 0;
+            monitor->reset(monitor_rate / 10);
+        }
         if (rate == sample_rate) return true;
         const auto config = ma_resampler_config_init(ma_format_f32, 1, rate, sample_rate, ma_resample_algorithm_linear);
         resampling = ma_resampler_init(&config, nullptr, &resampler) == MA_SUCCESS;
@@ -80,11 +86,12 @@ struct CaptureState {
     }
 
     void collect(const float* input, ma_uint64 frames) {
+        if (!input || released || cancelled) return;
+        if (monitor_rate) monitor->write(input, static_cast<size_t>(frames));
         if (!resampling) {
             append(input, static_cast<size_t>(frames));
             return;
         }
-        if (!input || released || cancelled) return;
         while (frames && target.count.load(std::memory_order_relaxed) < target.samples.size() && !released && !cancelled) {
             ma_uint64 consumed = frames, produced = resampled.size();
             if (ma_resampler_process_pcm_frames(&resampler, input, &consumed, resampled.data(), &produced) != MA_SUCCESS ||
@@ -168,23 +175,32 @@ Json microphone_list() {
     return result;
 }
 
-std::vector<float> read_wav(const fs::path& path) {
+static std::vector<float> decode_wav(const fs::path& path, uint32_t* native_rate) {
     ma_decoder decoder{};
-    auto config = ma_decoder_config_init(ma_format_f32, 1, sample_rate);
+    auto config = ma_decoder_config_init(ma_format_f32, 1, native_rate ? 0 : sample_rate);
 #ifdef _WIN32
     const auto opened = ma_decoder_init_file_w(path.c_str(), &config, &decoder);
 #else
     const auto opened = ma_decoder_init_file(path.c_str(), &config, &decoder);
 #endif
     if (opened != MA_SUCCESS) return {};
-    std::vector<float> result(max_samples + 1);
+    const uint32_t rate = decoder.outputSampleRate;
+    if (!valid_monitor_rate(rate)) {
+        ma_decoder_uninit(&decoder);
+        return {};
+    }
+    if (native_rate) *native_rate = rate;
+    const size_t limit = size_t(max_samples / sample_rate) * rate;
+    std::vector<float> result(limit + 1);
     ma_uint64 count = 0;
     const auto status = ma_decoder_read_pcm_frames(&decoder, result.data(), result.size(), &count);
     ma_decoder_uninit(&decoder);
-    if ((status != MA_SUCCESS && status != MA_AT_END) || count > max_samples) return {};
+    if ((status != MA_SUCCESS && status != MA_AT_END) || count > limit) return {};
     result.resize(size_t(count));
     return result;
 }
+
+std::vector<float> read_wav(const fs::path& path) { return decode_wav(path, nullptr); }
 
 bool contains_audio(const float* samples, size_t count) {
     constexpr size_t frame_size = 320;
@@ -317,7 +333,8 @@ struct MicrophoneCapture::Device {
 
     bool matches(const AudioInput& requested) {
         if (!opened || endpoint.invalidated || input.microphone != requested.microphone ||
-            input.monitoring != requested.monitoring || (input.monitoring && input.low_latency != requested.low_latency))
+            input.monitoring != requested.monitoring || input.native_capture != requested.native_capture ||
+            (input.monitoring && input.low_latency != requested.low_latency))
             return false;
         if (!input.microphone.empty()) return true;
         const auto current = default_microphone();
@@ -364,6 +381,10 @@ struct MicrophoneCapture::Device {
             config.pUserData = &endpoint;
             opened = ma_device_init(&context.value, &config, &device) == MA_SUCCESS;
             if (!opened) return false;
+            if (!rate && !valid_monitor_rate(device.sampleRate)) {
+                close();
+                return false;
+            }
             if (state && !start(*state)) {
                 close();
                 return false;
@@ -390,6 +411,7 @@ struct MicrophoneCapture::Device {
             }
         }
         if (input.monitoring && try_device(ma_device_type_duplex, sample_rate, false)) return true;
+        if (input.native_capture && try_device(ma_device_type_capture, 0, false)) return true;
         return try_device(ma_device_type_capture, sample_rate, false);
     }
 
@@ -438,11 +460,39 @@ void MicrophoneCapture::prepare(const AudioInput& input) {
 void MicrophoneCapture::record(Recording& target, const AudioInput& input, const fs::path& injection, float monitor_gain,
                               const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
                               const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report,
-                              const std::function<void(const float*, size_t)>& monitor) {
+                              const std::function<void(uint32_t, const float*, size_t)>& monitor) {
     struct CloseFlag { Recording& value; ~CloseFlag() { value.closed = true; } } close{target};
     CaptureState state{target, released, cancelled, monitor_gain};
+    MonitorRing<float> monitor_queue;
+    state.monitor = monitor ? &monitor_queue : nullptr;
+    std::vector<float> monitor_packet(monitor ? monitor_packet_frames(max_monitor_rate) : 0);
+    const auto publish_monitor = [&] {
+        const auto rate = state.monitor_rate;
+        if (!rate || monitor_queue.available() < rate / 200) return;
+        const auto count = monitor_queue.read(monitor_packet.data(), monitor_packet_frames(rate));
+        if (count) monitor(rate, monitor_packet.data(), count);
+    };
     if (released || cancelled) return;
     if (!injection.empty()) {
+        if (monitor) {
+            uint32_t rate = 0;
+            const auto samples = decode_wav(injection, &rate);
+            if (samples.empty() || !state.set_rate(rate)) { target.error = XSL_BAD_REQUEST; return; }
+            const auto start = Clock::now();
+            bool started = false;
+            const size_t block = rate / 100;
+            for (size_t offset = 0; offset < samples.size() && !released && !cancelled; offset += block) {
+                state.collect(samples.data() + offset, std::min(block, samples.size() - offset));
+                if (!started && target.count) {
+                    report(target.level, true, target.count, {}, {});
+                    started = true;
+                }
+                publish_monitor();
+                std::this_thread::sleep_until(start + std::chrono::milliseconds(10 * (offset / block + 1)));
+            }
+            while (!released && !cancelled) std::this_thread::sleep_for(5ms);
+            return;
+        }
         const auto samples = read_wav(injection);
         if (samples.empty()) { target.error = XSL_BAD_REQUEST; return; }
         state.append(samples.data(), samples.size());
@@ -473,7 +523,6 @@ void MicrophoneCapture::record(Recording& target, const AudioInput& input, const
     } stop{active};
 
     bool started = false;
-    size_t monitored = 0;
     auto next_level = Clock::now();
     const auto warm_deadline = next_level + 150ms;
     while (!released && !cancelled) {
@@ -494,11 +543,7 @@ void MicrophoneCapture::record(Recording& target, const AudioInput& input, const
             started = true;
             next_level = now + 100ms;
         }
-        if (monitor && count - monitored >= sample_rate / 100) {
-            const auto frames = std::min(count - monitored, monitor_chunk_frames);
-            monitor(target.samples.data() + count - frames, frames);
-            monitored = count;
-        }
+        if (count) publish_monitor();
         if (target.microphone_test && count == target.samples.size()) break;
         std::this_thread::sleep_for(5ms);
     }

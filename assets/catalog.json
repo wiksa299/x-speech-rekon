@@ -1,17 +1,5 @@
 [
   {
-    "id": "moonshine-streaming-small",
-    "quant": "Q8_0",
-    "revision": "e53f28b0cb90308390c852068b950a1aadd238b0",
-    "file": "moonshine-streaming-small-Q8_0.gguf",
-    "bytes": 198506848,
-    "peak_cpu_ram_mib": 430,
-    "sha256": "d03670f69629b649085d0f44a63d97668b4119117cc9611a4e4ad94341713dfc",
-    "urls": [
-      "https://huggingface.co/handy-computer/moonshine-streaming-small-gguf/resolve/e53f28b0cb90308390c852068b950a1aadd238b0/moonshine-streaming-small-Q8_0.gguf"
-    ]
-  },
-  {
     "id": "parakeet-tdt-0.6b-v2",
     "quant": "Q4_K_M",
     "revision": "58239cf6d0ecb0af921e7936c1e5e0a8dba91dbb",
@@ -133,6 +121,18 @@
   },
   {
     "id": "fluid-speech-pro",
+    "quant": "Q4_K",
+    "revision": "7318433d936a85d496c9204cc5a7aeb5c3021476",
+    "file": "fluid-speech-pro-crispasr-q4_k.gguf",
+    "bytes": 403488608,
+    "peak_cpu_ram_mib": 524,
+    "sha256": "d8bdbca7f8c317c36ec25e0162915e8e8de32aed092e6480c5650ea3405b6e57",
+    "urls": [
+      "https://huggingface.co/cstr/fluid-speech-pro-GGUF/resolve/7318433d936a85d496c9204cc5a7aeb5c3021476/fluid-speech-pro-q4_k.gguf"
+    ]
+  },
+  {
+    "id": "fluid-speech-pro",
     "quant": "Q8_0",
     "revision": "7318433d936a85d496c9204cc5a7aeb5c3021476",
     "file": "fluid-speech-pro-crispasr-q8_0.gguf",
@@ -147,5 +147,77 @@
       "bytes": 940663968,
       "sha256": "1b9c613fe3b058895885105e696c203a1a0b47c37eace80d18b51e20dcdc5ffd"
     }
+  },
+  {
+    "id": "parakeet-tdt_ctc-110m",
+    "quant": "Q4_K_M",
+    "revision": "1c3f0d5378fdd358905cc410a93ed9e64f52d170",
+    "file": "parakeet-tdt_ctc-110m-Q4_K_M.gguf",
+    "bytes": 89989600,
+    "peak_cpu_ram_mib": 215,
+    "sha256": "486414fd90185a8c8a4ced7c123cfb133ff4f7958426c6b8bd9049946b56b448",
+    "urls": [
+      "https://huggingface.co/handy-computer/parakeet-tdt_ctc-110m-gguf/resolve/1c3f0d5378fdd358905cc410a93ed9e64f52d170/parakeet-tdt_ctc-110m-Q4_K_M.gguf"
+    ]
+  },
+  {
+    "id": "parakeet-tdt_ctc-110m",
+    "quant": "Q6_K",
+    "revision": "1c3f0d5378fdd358905cc410a93ed9e64f52d170",
+    "file": "parakeet-tdt_ctc-110m-Q6_K.gguf",
+    "bytes": 112311264,
+    "peak_cpu_ram_mib": 262,
+    "sha256": "c20520c245adf82e5166005f599cb3b95e7cf5192117e845be4bbcd39226d483",
+    "urls": [
+      "https://huggingface.co/handy-computer/parakeet-tdt_ctc-110m-gguf/resolve/1c3f0d5378fdd358905cc410a93ed9e64f52d170/parakeet-tdt_ctc-110m-Q6_K.gguf"
+    ]
+  },
+  {
+    "id": "parakeet-tdt_ctc-110m",
+    "quant": "Q8_0",
+    "revision": "1c3f0d5378fdd358905cc410a93ed9e64f52d170",
+    "file": "parakeet-tdt_ctc-110m-Q8_0.gguf",
+    "bytes": 135373280,
+    "peak_cpu_ram_mib": 286,
+    "sha256": "7dd44c74a331d788a4e5f8b16913b3feb29ced22cf5613aad0e0f6cd30516296",
+    "urls": [
+      "https://huggingface.co/handy-computer/parakeet-tdt_ctc-110m-gguf/resolve/1c3f0d5378fdd358905cc410a93ed9e64f52d170/parakeet-tdt_ctc-110m-Q8_0.gguf"
+    ]
+  },
+  {
+    "id": "gigaam-v4-e2e-rnnt",
+    "quant": "Q4_K_M",
+    "revision": "442d9ac7b0e71f6db48ad8021600a51bf48509c8",
+    "file": "gigaam-v4-e2e-rnnt-Q4_K_M.gguf",
+    "bytes": 143673344,
+    "peak_cpu_ram_mib": 186,
+    "sha256": "69720d3f4f3b9e92babc29afb4c556569095b31c4581a696804dd236d4d26fbc",
+    "urls": [
+      "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q4_K_M.gguf"
+    ]
+  },
+  {
+    "id": "gigaam-v4-e2e-rnnt",
+    "quant": "Q6_K",
+    "revision": "442d9ac7b0e71f6db48ad8021600a51bf48509c8",
+    "file": "gigaam-v4-e2e-rnnt-Q6_K.gguf",
+    "bytes": 198385536,
+    "peak_cpu_ram_mib": 259,
+    "sha256": "2a026b8f602b657009440404c58babff079ca459d947f2af9b481e6e0cb2a38b",
+    "urls": [
+      "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q6_K.gguf"
+    ]
+  },
+  {
+    "id": "gigaam-v4-e2e-rnnt",
+    "quant": "Q8_0",
+    "revision": "442d9ac7b0e71f6db48ad8021600a51bf48509c8",
+    "file": "gigaam-v4-e2e-rnnt-Q8_0.gguf",
+    "bytes": 255076352,
+    "peak_cpu_ram_mib": 312,
+    "sha256": "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29",
+    "urls": [
+      "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q8_0.gguf"
+    ]
   }
 ]

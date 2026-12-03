@@ -11,6 +11,7 @@
 #include <XPLMPlugin.h>
 #include <XPLMProcessing.h>
 #include <XPLMUtilities.h>
+#include <imgui_internal.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -66,6 +67,11 @@ uint64_t captured_session = 0, delivered_session = 0;
 int current = 0, drawn = 0;
 int vertices = 0, mouse_x = 0, mouse_y = 0;
 std::vector<std::pair<float, float>>* activity_card_bounds = nullptr;
+struct CopyFeedbackProbe {
+    ImU32 color;
+    bool matched = false;
+};
+CopyFeedbackProbe* copy_feedback_probe = nullptr;
 XPLMWindowID keyboard_window = nullptr;
 int settings_min_width = 0;
 std::string prefs;
@@ -304,6 +310,17 @@ void XPLMTransformScale(float, float) {}
 void XPLMDrawCalls(const XPLMMesh_t* mesh, int count, const XPLMDrawCall_t* commands) {
     require(mesh && mesh->vertex_count > 0 && mesh->index_count > 0, "draw mesh");
     vertices += mesh->vertex_count;
+    if (copy_feedback_probe && !copy_feedback_probe->matched) {
+        for (int i = 0; i < mesh->vertex_count; ++i) {
+            ImDrawVert vertex;
+            std::memcpy(&vertex, mesh->vertices + 5 * i, sizeof(vertex));
+            // The feedback row sits below Copy diagnostics and above the first card.
+            if (vertex.pos.y > 84.f && vertex.pos.y < 111.f && vertex.col == copy_feedback_probe->color) {
+                copy_feedback_probe->matched = true;
+                break;
+            }
+        }
+    }
     for (int i = 0; i < count; ++i) {
         const auto& call = commands[i];
         require(call.tex_ref != nullptr && call.element_count % 3 == 0, "draw call");
@@ -325,13 +342,82 @@ void XPLMDrawCalls(const XPLMMesh_t* mesh, int count, const XPLMDrawCall_t* comm
     }
 }
 
+static void check_scroll_page() {
+    bool overflow = false, scrollbar = false, rounded_track = false, thumb_over_track = false;
+    float width = 0.f, content_width = 0.f, scrollbar_width = 0.f, scroll_y = 0.f;
+    Window window([&] {
+        auto* draw = ImGui::GetWindowDrawList();
+        const int first_index = draw->IdxBuffer.Size;
+        if (begin_scroll_page("test-scroll")) {
+            const auto* page = ImGui::GetCurrentWindow();
+            width = ImGui::GetWindowWidth();
+            content_width = ImGui::GetContentRegionAvail().x;
+            scrollbar_width = page->ScrollbarSizes.x;
+            scroll_y = ImGui::GetScrollY();
+            scrollbar = page->ScrollbarY;
+            if (scrollbar) {
+                const auto track = ImGui::GetWindowScrollbarRect(ImGui::GetCurrentWindow(), ImGuiAxis_Y);
+                const auto background = ImGui::GetColorU32(ImGuiCol_ScrollbarBg);
+                const auto grab = ImGui::GetColorU32(ImGuiCol_ScrollbarGrab);
+                bool left_edge = false, right_edge = false, square_corner = false;
+                thumb_over_track = false;
+                for (int i = first_index; i < draw->IdxBuffer.Size; ++i) {
+                    const auto& vertex = draw->VtxBuffer[draw->IdxBuffer[i]];
+                    if (vertex.col == grab && left_edge && right_edge) thumb_over_track = true;
+                    if (vertex.col != background) continue;
+                    const bool left = vertex.pos.x <= track.Min.x + 1.5f;
+                    const bool right = vertex.pos.x >= track.Max.x - 1.5f;
+                    left_edge |= left;
+                    right_edge |= right;
+                    square_corner |= (left || right) &&
+                        (vertex.pos.y <= track.Min.y + 1.5f || vertex.pos.y >= track.Max.y - 1.5f);
+                }
+                rounded_track = left_edge && right_edge && !square_corner;
+            }
+            ImGui::Dummy({content_width, overflow ? 1000.f : 20.f});
+        }
+        ImGui::EndChild();
+    });
+    window.show("Scrollbar test");
+    auto& host = plugins[0].window;
+    const auto id = reinterpret_cast<XPLMWindowID>(&host);
+    const auto render = [&] {
+        for (int frame = 0; frame < 3; ++frame) host.drawWindowFunc(id, host.refcon);
+    };
+    for (const int window_width : {720, 480}) {
+        host.right = host.left + window_width;
+        render();
+        require(!scrollbar && width > 0.f && content_width == width, "short page does not reserve a scrollbar gutter");
+        overflow = true;
+        render();
+        require(scrollbar && content_width == width - scrollbar_width - 8.f, "scrolling page has an eight-unit gutter");
+        require(rounded_track && thumb_over_track, "four rounded track corners and native thumb above the track");
+        mouse_x = host.left + 40;
+        mouse_y = host.top - 100;
+        host.handleMouseWheelFunc(id, mouse_x, mouse_y, 0, -1, host.refcon);
+        render();
+        require(scroll_y > 0.f, "wheel scrolls the page");
+        mouse_x = mouse_y = 0;
+        overflow = false;
+        render();
+        require(!scrollbar && content_width == width, "scrollbar gutter disappears when the content fits");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--write-preferences")
             return run_preferences_writer(std::cin, std::cout);
         if (fs::path(argv[0]).filename() == "xsl-engine") return locale_test_engine();
-        if (argc == 2 && std::string_view(argv[1]) == "--resize-grips") {
+        if (argc == 2 && std::string_view(argv[1]) == "--scroll-page") {
+            check_scroll_page();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--monitor-output") {
             test_monitor_output();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--resize-grips") {
             Window floating([] {}, 365, 400, {}, xplm_WindowDecorationSelfDecorated);
             floating.enable_resize_grips();
             floating.set_bounds({895, 934, 1260, 534});
@@ -392,7 +478,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("timed out waiting for helper event");
             };
             require(next().at("type") == "hello", "helper hello");
-            require(helper.send({{"type", "configure"}, {"generation", 1}, {"model", moonshine_small_id},
+            require(helper.send({{"type", "configure"}, {"generation", 1}, {"model", parakeet_110m_id},
                         {"path", fifo.string()}, {"sha256", std::string(64, 'a')}, {"preload", true}}), "block model load");
             require(next().at("state") == XSL_MODEL_LOADING, "inference worker is loading");
             require(helper.send({{"type", "microphones"}}) && next().at("type") == "microphones",
@@ -455,9 +541,11 @@ int main(int argc, char** argv) {
             engine.close();
 
             std::atomic<unsigned> monitor_frames{0};
+            std::atomic<unsigned> legacy_monitor_frames{0};
             const auto pressure = [&](const char* command) {
-                Process peer(helper, Process::Mode::engine, [&](uint64_t session, std::string_view pcm) {
-                    if (session == 1 && pcm == "4000") ++monitor_frames;
+                Process peer(helper, Process::Mode::engine, [&](uint64_t session, uint32_t rate, std::string_view pcm) {
+                    if (session == 1 && rate == 48000 && pcm == "4000") ++monitor_frames;
+                    if (session == 1 && rate == sample_rate && pcm == "4001") ++legacy_monitor_frames;
                 });
                 require(peer.start() && peer.send({{"type", command}}), "start message pressure fixture");
                 until([&] { return peer.failed(); }); // The fixture closes its pipe after writing the result.
@@ -466,7 +554,8 @@ int main(int argc, char** argv) {
                 return inbox.frames;
             };
             const auto mixed = pressure("fixture_telemetry_pressure");
-            require(monitor_frames == 200, "monitor PCM goes directly to its sink while the UI inbox is undrained");
+            require(monitor_frames == 200 && legacy_monitor_frames == 1,
+                    "monitor PCM preserves its rate, including the default for older helpers");
             std::vector<std::string> reliable;
             unsigned levels = 0, progress = 0;
             for (const auto& frame : mixed) {
@@ -620,7 +709,7 @@ int main(int argc, char** argv) {
             wait([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "original model ready");
             draw(1);
             draw(1);
-            click(80, 464); // Use this model.
+            click(80, 528); // Use this model, below the CPU memory selector.
             wait([&] { return read_trace().find("\nreplacement.gguf\n") != std::string::npos; }, "replacement identification requested");
             require(provider_request(XSL_SUBSCRIBE).status == XSL_OK, "subscribe to recognition");
             const auto take = provider_request();
@@ -777,9 +866,9 @@ int main(int argc, char** argv) {
             settings_window.bottom = settings_window.top - 1800;
             draw(1);
             draw(1);
-            click(80, 1000);
+            click(80, 1064);
             draw(1);
-            click(100, 1137); // Français in the expanded interface-language selector.
+            click(100, 1201); // Français in the expanded interface-language selector.
             require(menu_labels[1] == "Réglages" && menu_labels[2] == "Afficher le diagnostic", "manual override reaches both plugins");
             language = xplm_Language_English;
             draw(1);
@@ -814,7 +903,14 @@ int main(int argc, char** argv) {
             require(cards[0].second - cards[0].first >= 61.f && cards[0].second - cards[0].first <= 62.f,
                     "two-line activity card is 62 units high");
             const auto collapsed_card = vertices;
-            click(49, static_cast<int>(cards[0].first) + 20);
+            const auto card_heading_y = static_cast<int>(cards[0].first) + 20;
+            mouse_x = settings_window.left + 49;
+            mouse_y = settings_window.top - card_heading_y;
+            draw(1);
+            vertices = 0;
+            draw(1);
+            require(vertices == collapsed_card, "hovering an activity heading adds no background");
+            click(49, card_heading_y);
             vertices = 0;
             draw(1);
             require(vertices > collapsed_card, "expanding the request draws recognition and timing details");
@@ -856,7 +952,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto copy_tool = root / "bin/wl-copy";
-        std::ofstream(copy_tool) << "#!/bin/sh\ncat > \"$XSL_TEST_CLIPBOARD\"\n";
+        std::ofstream(copy_tool) << "#!/bin/sh\n[ -e \"$XSL_TEST_CLIPBOARD.fail\" ] && exit 1\ncat > \"$XSL_TEST_CLIPBOARD\"\n";
         fs::permissions(copy_tool, fs::perms::owner_exec, fs::perm_options::add);
         const auto paste_tool = root / "bin/wl-paste";
         std::ofstream(paste_tool) << "#!/bin/sh\nsleep 0.05\ncat \"$XSL_TEST_CLIPBOARD\"\n";
@@ -866,7 +962,8 @@ int main(int argc, char** argv) {
         const auto tool_path = (root / "bin").string() + ":" + (inherited_path ? inherited_path : "");
         require(setenv("PATH", tool_path.c_str(), 1) == 0 &&
                 setenv("WAYLAND_DISPLAY", "xsl-test", 1) == 0 &&
-                setenv("XSL_TEST_CLIPBOARD", clipboard.c_str(), 1) == 0, "isolated clipboard fixture");
+                setenv("XSL_TEST_CLIPBOARD", clipboard.c_str(), 1) == 0 &&
+                unsetenv("DISPLAY") == 0, "isolated clipboard fixture");
 
         load(1, argv[1], root / "64/lin.xpl");
         load(2, argv[2], root / "diagnostic/64/lin.xpl");
@@ -913,6 +1010,24 @@ int main(int argc, char** argv) {
         require(vertices > empty_activity, "Activity displays rejected requests");
         click(327, 28);
         draw(1);
+        const auto draws_copy_feedback = [](ImU32 color) {
+            CopyFeedbackProbe probe{color};
+            copy_feedback_probe = &probe;
+            draw(1);
+            copy_feedback_probe = nullptr;
+            return probe.matched;
+        };
+        const auto wait_for_copy_feedback = [&](ImU32 color) {
+            const auto deadline = Clock::now() + 2s;
+            do {
+                if (draws_copy_feedback(color)) return true;
+                std::this_thread::sleep_for(10ms);
+            } while (Clock::now() < deadline);
+            return false;
+        };
+        constexpr auto muted = IM_COL32(163, 171, 184, 255);
+        constexpr auto red = IM_COL32(237, 148, 150, 255);
+        require(!draws_copy_feedback(muted) && !draws_copy_feedback(red), "copy feedback row starts empty");
         click(93, 68);
         const auto copy_deadline = Clock::now() + 2s;
         std::string report;
@@ -925,6 +1040,13 @@ int main(int argc, char** argv) {
         require(report.find("X-Plane / SDK: 12440 / 440") != std::string::npos &&
                 report.find("MODEL_UNAVAILABLE") != std::string::npos &&
                 report.find(root.string()) == std::string::npos, "copied diagnostics contain only technical data");
+        require(wait_for_copy_feedback(muted), "copy success renders in muted grey");
+        auto fail_copy = clipboard;
+        fail_copy += ".fail";
+        std::ofstream(fail_copy) << "fail";
+        click(93, 68);
+        require(wait_for_copy_feedback(red), "copy failure renders in red");
+        require(fs::remove(fail_copy), "restore fixture clipboard");
         provider_window.right = default_right;
         provider_window.bottom = default_bottom;
         click(48, 28);

@@ -13,24 +13,6 @@
  #ifdef __cplusplus
  }
  #endif
---- a/src/arch/moonshine_streaming/model.cpp
-+++ b/src/arch/moonshine_streaming/model.cpp
-@@ -294,6 +294,7 @@
-         gguf_free(gguf_data);
-         return st;
-     }
-+    m->listen_gpu_weight_bytes = m->weight_storage.gpu_bytes(m->primary_backend);
-     gguf_free(gguf_data);
- 
-     m->t_load_us = ggml_time_us() - t_load_start;
-@@ -1059,6 +1060,7 @@
- 
-     const auto           boost       = build_vocabulary_boost(*cm, params);
-     const bool           use_boost   = !boost.empty();
-+    cc->listen_vocabulary_applied = use_boost;
-     int                  boost_state = transcribe::PhraseBoost::root;
-     std::vector<float>   logits_host;
-     std::vector<int32_t> generated_ids;
 --- a/src/arch/parakeet/model.cpp
 +++ b/src/arch/parakeet/model.cpp
 @@ -545,6 +545,7 @@

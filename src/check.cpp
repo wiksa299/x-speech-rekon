@@ -98,7 +98,7 @@ public:
 
     void transcribe_models(const fs::path& folder, const Json& catalog, const fs::path& wav,
                            const std::string& selection, bool microphone, std::string compute, const std::string& language,
-                           int beam_width, bool expect_reference) {
+                           int beam_width, bool expect_reference, bool expect_ranked) {
         if (compute == "vulkan" || compute == "metal") {
             const auto prefix = compute + "/";
             const auto device = std::find_if(devices_.begin(), devices_.end(), [&](const Json& item) {
@@ -145,7 +145,8 @@ public:
             uint64_t session = 0;
             deliveries_.clear();
             check_status(broker_.begin_local(wav.u8string(), Clock::now(), session));
-            result(session, XSL_VOCAB_NONE, name + " offline", expect_reference);
+            const auto paths = settings.profile.supports_beam() ? beam_width : 1;
+            result(session, XSL_VOCAB_NONE, name + " offline", expect_reference, paths, expect_ranked);
 
             settings.early = true;
             settings.load = LoadPolicy::on_activate;
@@ -180,16 +181,17 @@ public:
             }
             command(XSL_PTT_END, session);
             result(session, settings.profile.supports_vocabulary(settings.early) ? XSL_VOCAB_APPLIED : XSL_VOCAB_UNSUPPORTED,
-                   name + " PTT", expect_reference);
+                   name + " PTT", expect_reference, paths, expect_ranked);
             if (microphone) return;
         }
     }
 
-    void verify_model_discovery(const fs::path& folder, const Json& catalog) {
-        const auto entry = std::find_if(catalog.begin(), catalog.end(), [](const Json& model) {
-            return model.at("id") == "moonshine-streaming-small";
+    void verify_model_discovery(const fs::path& folder, const Json& catalog, const std::string& selection) {
+        const auto entry = std::find_if(catalog.begin(), catalog.end(), [&](const Json& model) {
+            return selection.empty() ? model.at("id") == parakeet_110m_id && model.at("quant") == "Q6_K" :
+                matches(model, selection);
         });
-        if (entry == catalog.end()) throw std::runtime_error("Missing Moonshine Small fixture");
+        if (entry == catalog.end()) throw std::runtime_error("Missing model discovery fixture");
         const auto original = folder / fs::u8path(entry->at("file").get<std::string>());
         const auto fixture = fs::temp_directory_path() / fs::u8path(
             "xsl modèles " + std::to_string(Clock::now().time_since_epoch().count()));
@@ -213,9 +215,10 @@ public:
         const auto scanned = message("scan", 10s);
         if (!scanned.value("truncated", false)) throw std::runtime_error("missing scan limit indication");
         const auto& items = scanned.at("items");
+        const auto expected_state = Profile{entry->at("id"), {}, {}, {}, {}}.fluid() ? "verified" : "candidate";
         bool valid = false, invalid = false;
         for (const auto& item : items) {
-            valid |= item.value("id", "") == entry->at("id") && item.value("state", "") == "candidate";
+            valid |= item.value("id", "") == entry->at("id") && item.value("state", "") == expected_state;
             invalid |= item.value("state", "") == "invalid";
         }
         if (!valid || !invalid) throw std::runtime_error("unexpected renamed/truncated GGUF states");
@@ -261,7 +264,8 @@ private:
         }
         throw std::runtime_error("no CAPTURE_STARTED");
     }
-    void result(uint64_t session, uint32_t vocabulary, const std::string& name, bool expect_reference) {
+    void result(uint64_t session, uint32_t vocabulary, const std::string& name, bool expect_reference,
+                int paths, bool expect_ranked) {
         const auto end = Clock::now() + 22s;
         while (Clock::now() < end) {
             poll();
@@ -274,7 +278,8 @@ private:
                 if (expect_reference && !matches_english_reference(text))
                     throw std::runtime_error("expected heading 270 and gear down for " + name + ": " + text);
                 const auto& candidates = event.result.at("candidates");
-                if (!candidates.is_array() || candidates.size() > XSL_MAX_CANDIDATES ||
+                if (!candidates.is_array() || candidates.size() > static_cast<size_t>(paths) ||
+                    (expect_ranked && candidates.size() < 2) ||
                     (!candidates.empty() && candidates.front() != event.result.at("text")))
                     throw std::runtime_error("unexpected ranked candidates for " + name);
                 std::cout << name << " [" << event.result.value("compute_ms", 0)
@@ -340,10 +345,12 @@ int run(const std::vector<fs::path>& args) {
         if (std::find(args.begin(), args.end(), fs::path("--fetch")) != args.end())
             check.fetch(models, catalog, selection);
         if (std::find(args.begin(), args.end(), fs::path("--verify-files")) != args.end())
-            check.verify_model_discovery(models, catalog);
+            check.verify_model_discovery(models, catalog, selection);
         const auto wav = option("--wav");
         const bool expect_reference = std::find(args.begin(), args.end(), fs::path("--expect-reference")) != args.end();
+        const bool expect_ranked = std::find(args.begin(), args.end(), fs::path("--expect-ranked")) != args.end();
         if (expect_reference && wav.empty()) throw std::runtime_error("--expect-reference requires --wav");
+        if (expect_ranked && wav.empty()) throw std::runtime_error("--expect-ranked requires --wav");
         if (!wav.empty()) {
             const auto microphone = std::find(args.begin(), args.end(), fs::path("--mic")) != args.end();
             if (microphone && expect_reference) throw std::runtime_error("--expect-reference uses file audio");
@@ -352,9 +359,11 @@ int run(const std::vector<fs::path>& args) {
             const auto width = option("--beam").u8string();
             if (!width.empty() && (width.size() != 1 || width[0] < '1' || width[0] > '4'))
                 throw std::runtime_error("--beam expects 1, 2, 3 or 4");
+            if (expect_ranked && (width.empty() || width == "1"))
+                throw std::runtime_error("--expect-ranked requires --beam 2, 3 or 4");
             check.transcribe_models(models, catalog, wav, selection, microphone,
                                     compute.empty() ? "cpu" : compute, language.empty() ? "auto" : language,
-                                    width.empty() ? 1 : width[0] - '0', expect_reference);
+                                    width.empty() ? 1 : width[0] - '0', expect_reference, expect_ranked);
         }
         return 0;
     } catch (const std::exception& error) {

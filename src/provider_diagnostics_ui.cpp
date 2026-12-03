@@ -22,7 +22,7 @@ std::string incident_time(std::time_t when) {
 }
 } // namespace
 
-std::vector<std::pair<std::string, std::string>> Provider::engine_memory_fields() const {
+std::vector<Provider::DisplayField> Provider::engine_memory_fields() const {
     const auto format_memory = [&](double bytes) -> std::string {
         char buffer[48];
         std::snprintf(buffer, sizeof(buffer), "%.0f %s", bytes / (1024 * 1024), tr("memory_unit"));
@@ -33,7 +33,7 @@ std::vector<std::pair<std::string, std::string>> Provider::engine_memory_fields(
             return "—";
         return format_memory(engine_memory_.at(key).get<double>());
     };
-    std::vector<std::pair<std::string, std::string>> fields = {{tr("engine_ram"), memory_value("ram_bytes")}};
+    std::vector<DisplayField> fields = {{tr("engine_ram"), memory_value("ram_bytes")}};
     const auto& compute = broker_.settings().compute;
     if (compute == "cpu") return fields;
 
@@ -46,14 +46,14 @@ std::vector<std::pair<std::string, std::string>> Provider::engine_memory_fields(
         shared = engine_memory_.at("gpu_shared").get<bool>();
     const auto measured = current ? memory_value("gpu_bytes") : "—";
     if (measured == "—" && broker_.gpu_weight_bytes() && !broker_.cpu_fallback()) {
-        fields.emplace_back(tr("engine_gpu_weights"), format_memory(double(broker_.gpu_weight_bytes())));
+        fields.push_back({tr("engine_gpu_weights"), format_memory(double(broker_.gpu_weight_bytes()))});
     } else {
-        fields.emplace_back(tr(shared ? "engine_gpu_shared" : "engine_vram"), measured);
+        fields.push_back({tr(shared ? "engine_gpu_shared" : "engine_vram"), measured});
     }
     return fields;
 }
 
-std::vector<std::pair<std::string, std::string>> Provider::last_test_timing_fields() const {
+std::vector<Provider::DisplayField> Provider::last_test_timing_fields() const {
     if (!last_test_timings_.is_object()) return {};
     const auto duration = [&](const char* key) -> std::string {
         const auto it = last_test_timings_.find(key);
@@ -80,7 +80,7 @@ std::string Provider::last_test_timing_summary() const {
     return summary;
 }
 
-std::vector<std::pair<std::string, std::string>> Provider::diagnostic_fields() const {
+std::vector<Provider::DisplayField> Provider::diagnostic_fields() const {
     const auto& profile = broker_.settings().profile;
     const char* missing = tr("unavailable");
     const char* model_state = missing;
@@ -91,21 +91,25 @@ std::vector<std::pair<std::string, std::string>> Provider::diagnostic_fields() c
     }
 
     auto actual = broker_.model_state() == XSL_MODEL_READY ? broker_.actual_compute() : "";
+    const bool fallback = !actual.empty() && broker_.cpu_fallback();
     if (actual.empty()) actual = missing;
-    else if (broker_.cpu_fallback())
+    else if (fallback)
         actual += tr("cpu_fallback_suffix");
 
     std::string monitoring = missing;
+    auto monitoring_tone = TextTone::normal;
     if (last_monitoring_.is_object()) {
         const auto mode = last_monitoring_.at("mode").get<std::string>();
         if (mode == "capture_only") {
             monitoring = tr("capture_only_monitoring_unavailable");
+            monitoring_tone = TextTone::warning;
         } else {
             const auto route = last_monitoring_.at("route").get<std::string>();
             monitoring = std::string(tr(("monitoring_output_" + route).c_str())) + " · " + tr(mode.c_str());
         }
     }
-    std::vector<std::pair<std::string, std::string>> fields = {
+    const auto microphone = microphone_label();
+    std::vector<DisplayField> fields = {
         {"X-Speech Listen", XSL_VERSION},
         {"X-Plane / SDK", std::to_string(xplane_version_) + " / " + std::to_string(sdk_version_)},
         {tr("engine"), engine_state_label()},
@@ -114,24 +118,26 @@ std::vector<std::pair<std::string, std::string>> Provider::diagnostic_fields() c
         {tr("model"),
          broker_.model_state() == XSL_MODEL_READY ? std::string(model_label(profile.id)) + " · " + profile.quant : missing},
         {tr("model_state"), model_state},
-        {tr("selected_microphone"), microphone_label()},
-        {tr("last_microphone_monitoring"), std::move(monitoring)},
+        {tr("selected_microphone"), microphone.value_or(tr("selected_microphone_missing")),
+            microphone ? TextTone::normal : TextTone::warning},
+        {tr("last_microphone_monitoring"), std::move(monitoring), monitoring_tone},
         {tr("requested_compute"), compute_label(preferences_settings_.compute)},
-        {tr("effective_compute"), std::move(actual)},
+        {tr("effective_compute"), std::move(actual), fallback ? TextTone::warning : TextTone::normal},
     };
     const auto storage = writer_.status();
-    fields.emplace_back(tr("settings_storage"), storage.pending() ? tr("settings_saving") :
-                        storage.failed() ? tr("write_failed_retrying") : "OK");
+    fields.push_back({tr("settings_storage"), storage.pending() ? tr("settings_saving") :
+        storage.failed() ? tr("write_failed_retrying") : "OK",
+        storage.pending() ? TextTone::muted : storage.failed() ? TextTone::warning : TextTone::normal});
     if (broker_.service_ready() && preferences_settings_.compute == "cpu")
         fields.insert(fields.begin() + 4, {tr("cpu_threads"), std::to_string(broker_.settings().cpu_threads)});
     if (broker_.preload_deferred())
-        fields.emplace_back(tr("engine_recovery"), tr("preload_deferred_after_timeout"));
+        fields.push_back({tr("engine_recovery"), tr("preload_deferred_after_timeout"), TextTone::warning});
     if (last_capture_) {
         const auto milliseconds = [](uint32_t value) { return std::to_string(value) + " ms"; };
         if (const auto first = last_capture_->first_audio_ms())
-            fields.emplace_back(tr("capture_first_block"), milliseconds(*first));
+            fields.push_back({tr("capture_first_block"), milliseconds(*first)});
         if (const auto confirmation = last_capture_->confirmation_ms())
-            fields.emplace_back(tr("capture_confirmation"), milliseconds(*confirmation));
+            fields.push_back({tr("capture_confirmation"), milliseconds(*confirmation)});
     }
     const auto memory = engine_memory_fields();
     fields.insert(fields.begin() + 4, memory.begin(), memory.end());
@@ -148,10 +154,10 @@ void Provider::draw_diagnostic() {
     ImGui::BeginDisabled(clipboard_copy_.valid());
     if (ImGui::Button(ui_label("copy_diagnostics"))) {
         std::string report;
-        for (const auto& [label, value] : fields) report += label + ": " + value + "\n";
+        for (const auto& field : fields) report += field.label + ": " + field.value + "\n";
         if (!timings.empty()) {
             report += "\n" + std::string(tr("last_test_timings")) + "\n" + last_test_timing_summary() + "\n";
-            for (const auto& [label, value] : timings) report += label + ": " + value + "\n";
+            for (const auto& field : timings) report += field.label + ": " + field.value + "\n";
         }
         if (!incidents_.empty()) {
             report += "\n";
@@ -173,24 +179,21 @@ void Provider::draw_diagnostic() {
     }
     ImGui::EndDisabled();
     if (clipboard_result_) {
-        const char* feedback = *clipboard_result_ ?
-            tr("copied") :
-            tr("could_not_copy_to_the_system_clipboard");
-        ImGui::TextWrapped("%s", feedback);
+        const bool copied = *clipboard_result_;
+        wrapped_text(copied ? TextTone::muted : TextTone::error,
+            tr(copied ? "copied" : "could_not_copy_to_the_system_clipboard"));
     }
 
-    const auto draw_fields = [](const char* table, const auto& rows) {
+    const auto draw_fields = [](const char* table, const std::vector<DisplayField>& rows) {
         const float label_width = std::min(174.f, ImGui::GetContentRegionAvail().x * 0.44f);
         if (ImGui::BeginTable(table, 2, ImGuiTableFlags_NoPadOuterX)) {
             ImGui::TableSetupColumn(ui_label("field"), ImGuiTableColumnFlags_WidthFixed, label_width);
             ImGui::TableSetupColumn(ui_label("value"), ImGuiTableColumnFlags_WidthStretch);
-            for (const auto& [label, value] : rows) {
+            for (const auto& [label, value, tone] : rows) {
                 ImGui::TableNextColumn();
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                ImGui::TextWrapped("%s", label.c_str());
-                ImGui::PopStyleColor();
+                wrapped_text(TextTone::muted, label.c_str());
                 ImGui::TableNextColumn();
-                ImGui::TextWrapped("%s", value.c_str());
+                wrapped_text(tone, value.c_str());
             }
             ImGui::EndTable();
         }
@@ -202,9 +205,7 @@ void Provider::draw_diagnostic() {
     ImGui::EndChild();
     if (ImGui::BeginChild("diagnostic-timings", {}, settings_panel_flags)) {
         window_.section_heading(tr("last_test_timings"));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%s", last_test_timing_summary().c_str());
-        ImGui::PopStyleColor();
+        wrapped_text(TextTone::muted, last_test_timing_summary().c_str());
         if (!timings.empty()) draw_fields("last-test-fields", timings);
     }
     ImGui::EndChild();
@@ -216,7 +217,7 @@ void Provider::draw_diagnostic() {
         }
         for (const auto& incident : incidents_) {
             ImGui::TextDisabled("%s", incident_time(incident.when).c_str());
-            ImGui::TextWrapped("%s", activity_status(incident.status, incident.stage, incident.source));
+            wrapped_text(request_status_tone(incident.status), activity_status(incident.status, incident.stage, incident.source));
         }
     }
     ImGui::EndChild();

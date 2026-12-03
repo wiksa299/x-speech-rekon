@@ -4,7 +4,14 @@ function(xsl_prepare_transcribe upstream source_dir)
     find_package(Git REQUIRED)
     set(listen "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen.patch")
     set(audit "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-audit.patch")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${listen}" "${audit}")
+    set(gigaam "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-gigaam.patch")
+    set(gigaam_beam "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-gigaam-beam.patch")
+    set(gigaam_vulkan "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-gigaam-vulkan.patch")
+    set(cpu_memory "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-cpu-memory.patch")
+    # Apply the relevant runtime changes from upstream PR #271.
+    set(mel_threads "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-mel-threads.patch")
+    set(patches "${listen}" "${audit}" "${gigaam}" "${gigaam_beam}" "${gigaam_vulkan}" "${cpu_memory}" "${mel_threads}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${patches})
 
     # Stage from the original source on every configure. Publish only changed files so
     # a no-op configure preserves Ninja's timestamps and caller-supplied sources.
@@ -15,14 +22,16 @@ function(xsl_prepare_transcribe upstream source_dir)
     set(command "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${parent}" "${GIT_EXECUTABLE}" apply)
     if(EXISTS "${stage}/include/transcribe/listen.h")
         # Also accept overrides with these exact patches already applied.
-        execute_process(COMMAND ${command} --check --reverse "${audit}" WORKING_DIRECTORY "${stage}"
-            RESULT_VARIABLE audit_applied OUTPUT_QUIET ERROR_QUIET)
-        if(audit_applied EQUAL 0)
-            execute_process(COMMAND ${command} --reverse "${audit}" WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
-        endif()
+        foreach(patch IN ITEMS "${mel_threads}" "${cpu_memory}" "${gigaam_vulkan}" "${gigaam_beam}" "${gigaam}" "${audit}")
+            execute_process(COMMAND ${command} --check --reverse "${patch}" WORKING_DIRECTORY "${stage}"
+                RESULT_VARIABLE applied OUTPUT_QUIET ERROR_QUIET)
+            if(applied EQUAL 0)
+                execute_process(COMMAND ${command} --reverse "${patch}" WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
+            endif()
+        endforeach()
         execute_process(COMMAND ${command} --reverse "${listen}" WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
     endif()
-    foreach(patch IN ITEMS "${listen}" "${audit}")
+    foreach(patch IN LISTS patches)
         execute_process(COMMAND ${command} "${patch}" WORKING_DIRECTORY "${stage}" COMMAND_ERROR_IS_FATAL ANY)
     endforeach()
     xsl_prune_transcribe("${stage}")

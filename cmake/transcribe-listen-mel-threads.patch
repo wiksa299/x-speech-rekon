@@ -1,0 +1,75 @@
+diff --git a/src/arch/parakeet/model.cpp b/src/arch/parakeet/model.cpp
+--- a/src/arch/parakeet/model.cpp
++++ b/src/arch/parakeet/model.cpp
+@@ -1305,7 +1305,7 @@
+     int           mel_n_mels   = 0;
+     int           mel_n_frames = 0;
+     if (const transcribe_status mst =
+-            pm->mel->compute(pcm, static_cast<size_t>(n_samples), pc->mel_buf, mel_n_mels, mel_n_frames);
++            pm->mel->compute(pcm, static_cast<size_t>(n_samples), pc->mel_buf, mel_n_mels, mel_n_frames, pc->n_threads);
+         mst != TRANSCRIBE_OK) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet run: MelFrontend::compute failed (%s)",
+                 transcribe_status_string(mst));
+@@ -1761,7 +1761,8 @@
+                                 std::vector<float> & probs) {
+     std::vector<float> mel;
+     int                n_mels = 0, n_frames = 0;
+-    if (const transcribe_status st = pm->mel->compute(pcm, static_cast<size_t>(n_samples), mel, n_mels, n_frames);
++    if (const transcribe_status st =
++            pm->mel->compute(pcm, static_cast<size_t>(n_samples), mel, n_mels, n_frames, pc->n_threads);
+         st != TRANSCRIBE_OK) {
+         return st;
+     }
+@@ -2378,7 +2379,7 @@
+         }
+         int                     this_mels = 0, this_frames = 0;
+         const transcribe_status st =
+-            pm->mel->compute(pcm[i], static_cast<size_t>(n_samples[i]), mels[i], this_mels, this_frames);
++            pm->mel->compute(pcm[i], static_cast<size_t>(n_samples[i]), mels[i], this_mels, this_frames, 1);
+         if (st != TRANSCRIBE_OK || this_frames <= 0) {
+             return false;
+         }
+@@ -3214,7 +3215,8 @@
+     int           mel_n_mels   = 0;
+     int           mel_n_frames = 0;
+     if (const transcribe_status mst =
+-            pm->mel->compute(window_pcm.data(), window_pcm.size(), pc->mel_buf, mel_n_mels, mel_n_frames);
++            pm->mel->compute(window_pcm.data(), window_pcm.size(), pc->mel_buf, mel_n_mels, mel_n_frames,
++                             pc->n_threads);
+         mst != TRANSCRIBE_OK) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet buffered: MelFrontend::compute failed (%s)",
+                 transcribe_status_string(mst));
+diff --git a/src/arch/parakeet/multitalker.cpp b/src/arch/parakeet/multitalker.cpp
+--- a/src/arch/parakeet/multitalker.cpp
++++ b/src/arch/parakeet/multitalker.cpp
+@@ -97,7 +97,8 @@
+     const int64_t      t_mel_start = ggml_time_us();
+     std::vector<float> mel;
+     int                n_mels = 0, n_frames = 0;
+-    if (const transcribe_status st = pm->mel->compute(pcm, static_cast<size_t>(n_samples), mel, n_mels, n_frames);
++    if (const transcribe_status st =
++            pm->mel->compute(pcm, static_cast<size_t>(n_samples), mel, n_mels, n_frames, pc->n_threads);
+         st != TRANSCRIBE_OK) {
+         return st;
+     }
+@@ -377,7 +378,7 @@
+     std::vector<float> diar_mel;
+     int                dm_mels = 0, dm_frames = 0;
+     if (const transcribe_status st =
+-            pm->diar_mel->compute(pcm, static_cast<size_t>(n_samples), diar_mel, dm_mels, dm_frames);
++            pm->diar_mel->compute(pcm, static_cast<size_t>(n_samples), diar_mel, dm_mels, dm_frames, pc->n_threads);
+         st != TRANSCRIBE_OK) {
+         return st;
+     }
+diff --git a/src/arch/sortformer/model.cpp b/src/arch/sortformer/model.cpp
+--- a/src/arch/sortformer/model.cpp
++++ b/src/arch/sortformer/model.cpp
+@@ -965,7 +965,7 @@
+     }
+     int mel_n_mels = 0, mel_n_frames = 0;
+     if (const transcribe_status mst =
+-            pm->mel->compute(pcm, static_cast<size_t>(n_samples), pc->mel_buf, mel_n_mels, mel_n_frames);
++            pm->mel->compute(pcm, static_cast<size_t>(n_samples), pc->mel_buf, mel_n_mels, mel_n_frames, pc->n_threads);
+         mst != TRANSCRIBE_OK) {
+         return mst;
+     }

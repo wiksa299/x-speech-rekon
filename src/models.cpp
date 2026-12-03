@@ -150,8 +150,9 @@ Json inspect(const fs::path& path, const Json& catalog) {
     std::string id;
     if (architecture == "parakeet" && variant == "tdt-0.6b-v2") id = parakeet_v2_id;
     if (architecture == "parakeet" && variant == "tdt-0.6b-v3") id = parakeet_v3_id;
+    if (architecture == "parakeet" && variant == "tdt_ctc-110m") id = parakeet_110m_id;
+    if (architecture == "gigaam" && variant == gigaam_v4_id) id = variant;
     if (architecture == "parakeet" && variant == nemotron_id) id = nemotron_id;
-    if (architecture == "moonshine_streaming" && variant == moonshine_small_id) id = variant;
     if (architecture == "parakeet" && variant.empty()) {
         const auto name = meta(gguf, "general.name");
         if (name == "fluid-speech-mini") id = fluid_mini_id;
@@ -190,7 +191,11 @@ Json inspect(const fs::path& path, const Json& catalog) {
     if (type == 15 && q4) quant = "Q4_K_M";
     if (type == 18 && q6 && !q4) quant = "Q6_K";
     if (id == fluid_mini_id && q2 && q4) quant = "Q2_K/Q4_K";
-    if (id == fluid_pro_id && q8 && !q2 && !q4 && !q6) quant = "Q8_0";
+    if (id == fluid_pro_id && !q2 && !q6) {
+        // CrispASR stores the GGML tensor type in general.file_type.
+        if (type == GGML_TYPE_Q4_K && q4) quant = "Q4_K";
+        if (q8 && !q4) quant = "Q8_0";
+    }
     for (const auto& entry : catalog) {
         if (id != entry.at("id") || quant != entry.at("quant")) continue;
         if (Profile{id, {}, {}, {}, {}}.fluid() && size != entry.at("bytes")) {

@@ -14,7 +14,11 @@ void Provider::draw_tests() {
     window_.section_heading(tr("recognition_test"));
     const bool engine_ready = broker_.service_ready();
     const bool unavailable = !engine_ready || broker_.model_state() == XSL_MODEL_MISSING;
-    if (!engine_ready) ImGui::TextDisabled("%s", engine_state_label());
+    if (!engine_ready) {
+        const auto tone = engine_mode_ != EngineMode::enabled ? TextTone::muted :
+            engine_failure_ || engine_status_ == XSL_ENGINE_LOST ? TextTone::error : TextTone::warning;
+        wrapped_text(tone, engine_state_label());
+    }
     ImGui::BeginDisabled(unavailable || wav_ticket_ || (broker_.busy() && !local_held_));
     ImGui::PushStyleColor(ImGuiCol_Button, primary_button);
     ImGui::Button(ui_label("hold_to_talk"), {-1, 40});
@@ -36,15 +40,15 @@ void Provider::draw_tests() {
     if (wav_ticket_)
         ImGui::TextDisabled("%s", tr("waiting_for_a_file"));
     else if (wav_picker_failed_)
-        ImGui::TextWrapped("%s", tr("could_not_open_the_wav_file_picker"));
+        wrapped_text(TextTone::error, tr("could_not_open_the_wav_file_picker"));
 
     ImGui::Separator();
     ImGui::TextUnformatted(tr("transcript"));
     if (local_held_) {
-        ImGui::TextWrapped("%s", listening_ ? tr("provider_listening") :
-            tr("starting_microphone"));
+        wrapped_text(listening_ ? TextTone::muted : TextTone::warning,
+            tr(listening_ ? "provider_listening" : "starting_microphone"));
     } else if (test_pending_) {
-        ImGui::TextUnformatted(tr("test_transcribing"));
+        wrapped_text(TextTone::warning, tr("test_transcribing"));
     } else if (!test_text_.empty()) {
         window_.transcript(test_text_.c_str());
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -57,11 +61,9 @@ void Provider::draw_tests() {
         }
         ImGui::PopStyleColor();
     } else if (test_status_ != XSL_OK) {
-        ImGui::PushStyleColor(ImGuiCol_Text, request_status_color(test_status_));
-        ImGui::TextWrapped("%s", activity_status(test_status_, test_stage_, test_source_));
-        ImGui::PopStyleColor();
+        wrapped_text(request_status_tone(test_status_), activity_status(test_status_, test_stage_, test_source_));
     } else if (unavailable && engine_ready) {
-        ImGui::TextWrapped("%s", tr("test_requires_model"));
+        wrapped_text(TextTone::warning, tr("test_requires_model"));
     } else if (engine_ready) {
         ImGui::TextDisabled("%s", tr("no_result_yet"));
     }

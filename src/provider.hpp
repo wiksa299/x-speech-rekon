@@ -133,7 +133,7 @@ private:
 
     static const char* status_label(uint32_t code);
     static const char* activity_status(uint32_t status, uint32_t stage, TestSource source);
-    static ImVec4 request_status_color(uint32_t status);
+    static TextTone request_status_tone(uint32_t status);
     static const char* test_source_label(TestSource source);
     static const char* latency_label(TestSource source);
     static void setting_tooltip(const char* key);
@@ -142,9 +142,6 @@ private:
     static void end_paired_fields();
     static bool settings_checkbox(const char* key, bool* value, const char* hint = nullptr);
     static constexpr float paired_fields_min_width = 470.f;
-    static constexpr ImVec4 green_text{0.57f, 0.84f, 0.68f, 1};
-    static constexpr ImVec4 amber_text{0.94f, 0.73f, 0.46f, 1};
-    static constexpr ImVec4 red_text{0.93f, 0.58f, 0.59f, 1};
     static constexpr ImVec4 primary_button{0.16f, 0.36f, 0.57f, 1};
 
     void draw();
@@ -172,10 +169,14 @@ private:
     void draw_page(const char* id, void (Provider::*body)());
     void draw_diagnostic();
     void start_test(TestSource source, std::string wav = {});
-    std::string microphone_label() const;
-    std::vector<std::pair<std::string, std::string>> engine_memory_fields() const;
-    std::vector<std::pair<std::string, std::string>> diagnostic_fields() const;
-    std::vector<std::pair<std::string, std::string>> last_test_timing_fields() const;
+    std::optional<std::string> microphone_label() const;
+    struct DisplayField {
+        std::string label, value;
+        TextTone tone = TextTone::normal;
+    };
+    std::vector<DisplayField> engine_memory_fields() const;
+    std::vector<DisplayField> diagnostic_fields() const;
+    std::vector<DisplayField> last_test_timing_fields() const;
     std::string last_test_timing_summary() const;
 
     fs::path root_, preferences_, folder_;

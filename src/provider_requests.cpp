@@ -72,7 +72,6 @@ void Provider::on_inference_event(InferenceEvent event, const Json& message, Clo
     const auto path = broker_.settings().profile.path;
     const auto hash = broker_.settings().profile.sha256;
     broker_.accept(event, message, now);
-    if (broker_.service_ready()) manually_restarting_ = false;
     const auto& active = broker_.settings().profile;
     if (active.path != path || active.sha256 != hash) {
         if (!model_picker_edited_) {

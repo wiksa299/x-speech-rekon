@@ -1,0 +1,17 @@
+diff --git a/src/arch/gigaam/model.cpp b/src/arch/gigaam/model.cpp
+--- a/src/arch/gigaam/model.cpp
++++ b/src/arch/gigaam/model.cpp
+@@ -424,7 +424,12 @@
+         const transcribe::BackendKind kind = gm->plan.primary_kind;
+         const bool   on_gpu = kind != transcribe::BackendKind::Cpu && kind != transcribe::BackendKind::Accel &&
+                               kind != transcribe::BackendKind::Unknown;
+-        HostKeepWarm keep_warm(on_gpu && !transcribe::env::flag("TRANSCRIBE_GIGAAM_NO_KEEP_WARM"));
++        // Avoid busy-waiting on a CPU core while the simulator is running Vulkan.
++        constexpr const char * keep_warm_override = "TRANSCRIBE_GIGAAM_NO_KEEP_WARM";
++        const bool disable_keep_warm = transcribe::env::str(keep_warm_override)
++                                           ? transcribe::env::flag(keep_warm_override)
++                                           : kind == transcribe::BackendKind::Vulkan;
++        HostKeepWarm keep_warm(on_gpu && !disable_keep_warm);
+         if (ggml_backend_sched_graph_compute(gc->sched, eb.graph) != GGML_STATUS_SUCCESS) {
+             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "gigaam: graph_compute failed");
+             return TRANSCRIBE_ERR_BACKEND;

@@ -69,7 +69,7 @@ struct InferenceEvent {
 class Process {
 public:
     enum class Mode { engine, preferences };
-    using MonitorSink = std::function<void(uint64_t, std::string_view)>;
+    using MonitorSink = std::function<void(uint64_t, uint32_t, std::string_view)>;
     explicit Process(fs::path executable, Mode mode = Mode::engine, MonitorSink monitor = {});
     ~Process();
     Process(const Process&) = delete;
@@ -88,8 +88,9 @@ private:
 
 inline constexpr char parakeet_v2_id[] = "parakeet-tdt-0.6b-v2";
 inline constexpr char parakeet_v3_id[] = "parakeet-tdt-0.6b-v3";
+inline constexpr char parakeet_110m_id[] = "parakeet-tdt_ctc-110m";
+inline constexpr char gigaam_v4_id[] = "gigaam-v4-e2e-rnnt";
 inline constexpr char nemotron_id[] = "nemotron-3.5-asr-streaming-0.6b";
-inline constexpr char moonshine_small_id[] = "moonshine-streaming-small";
 inline constexpr char fluid_mini_id[] = "fluid-speech-mini";
 inline constexpr char fluid_pro_id[] = "fluid-speech-pro";
 
@@ -107,8 +108,9 @@ struct ModelInfo {
 inline constexpr ModelInfo model_options[] = {
     {parakeet_v3_id, "Parakeet v3", "model_description_parakeet_v3", true, VocabularyBias::adjustable_weight, false, false},
     {parakeet_v2_id, "Parakeet v2", "model_description_parakeet_v2", true, VocabularyBias::adjustable_weight, false, true},
+    {parakeet_110m_id, "Parakeet 110M", "model_description_parakeet_110m", true, VocabularyBias::adjustable_weight, false, true},
+    {gigaam_v4_id, "GigaAM v4", "model_description_gigaam_v4", true, VocabularyBias::adjustable_weight, false, false},
     {nemotron_id, "Nemotron 3.5 Streaming", "model_description_nemotron", false, VocabularyBias::fixed_weight, true, false},
-    {moonshine_small_id, "Moonshine Small", "model_description_moonshine_small", false, VocabularyBias::adjustable_weight, true, true},
     {fluid_mini_id, "Fluid Speech Mini", "model_description_fluid_mini", true, VocabularyBias::adjustable_weight, false, true},
     {fluid_pro_id, "Fluid Speech Pro", "model_description_fluid_pro", true, VocabularyBias::adjustable_weight, false, false},
 };
@@ -132,7 +134,9 @@ struct Profile {
     std::string sha256;
     bool parakeet_v2() const { return id == parakeet_v2_id; }
     bool nemotron() const { return id == nemotron_id; }
-    bool moonshine_small() const { return id == moonshine_small_id; }
+    bool supports_reduced_cpu_memory() const {
+        return id == parakeet_v2_id || id == parakeet_v3_id || id == parakeet_110m_id || nemotron();
+    }
     bool fluid() const { return id == fluid_mini_id || id == fluid_pro_id; }
     bool supports_beam() const { const auto* model = info(); return model && model->beam; }
     bool supports_vocabulary_weight() const {
@@ -162,8 +166,9 @@ struct Settings {
     UnloadPolicy unload = UnloadPolicy::after_idle;
     int idle_minutes = 5;
     int cpu_threads = 0;
+    bool reduce_cpu_memory = false;
     int beam_width = 1;
-    std::optional<bool> vocabulary_enabled;
+    bool vocabulary_enabled = true;
     float vocabulary_weight = -1.0f;
     bool early = false;
     bool prepare_microphone = false;
@@ -173,7 +178,7 @@ struct Settings {
     uint32_t monitor_gain_percent = XSL_DEFAULT_MONITOR_GAIN_PERCENT;
 
     bool lexical_bias_enabled() const {
-        return profile.supports_vocabulary() && vocabulary_enabled.value_or(!profile.moonshine_small()) &&
+        return profile.supports_vocabulary() && vocabulary_enabled &&
             (!profile.supports_vocabulary_weight() || vocabulary_weight != 0.0f);
     }
 };
@@ -281,6 +286,7 @@ private:
     uint32_t engine_unavailable_ = XSL_ENGINE_RESTARTING;
     std::string actual_compute_;
     bool cpu_fallback_ = false;
+    bool reduced_cpu_memory_ = false;
     uint64_t gpu_weight_bytes_ = 0;
     bool ready_ = false;
     Configuration configuration_ = Configuration::awaiting_state;

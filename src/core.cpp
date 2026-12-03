@@ -209,15 +209,17 @@ uint32_t Broker::begin(int client, std::string wav, Clock::time_point now, uint6
     const bool monitoring = !sample && settings_.sidetone && monitor_gain_percent != 0;
     const auto& profile = settings_.profile;
     std::string language;
-    if (settings_.profile.parakeet_v2()) language = "en";
-    else if (settings_.profile.nemotron()) language = settings_.language;
+    if (profile.parakeet_v2() || profile.id == parakeet_110m_id) language = "en";
+    else if (profile.nemotron()) language = settings_.language;
     Json request = {
         {"type", "begin"}, {"session", id}, {"generation", generation_},
         {"wav", std::move(wav)}, {"microphone", settings_.microphone},
         {"sidetone", monitoring}, {"low_latency_monitoring", monitoring && settings_.low_latency_monitoring},
+        {"native_capture", !sample && settings_.sidetone},
         {"monitor_gain_percent", monitor_gain_percent},
         {"diagnostic_timings", client == local_client},
         {"cpu_threads", settings_.cpu_threads},
+        {"reduce_cpu_memory", settings_.reduce_cpu_memory && profile.supports_reduced_cpu_memory()},
         {"early", settings_.early && profile.streaming()},
         {"beam_width", profile.supports_beam() ? settings_.beam_width : 1},
         {"vocabulary_weight", profile.supports_vocabulary_weight() ? settings_.vocabulary_weight : -1.0f},
@@ -267,7 +269,8 @@ uint32_t Broker::begin_microphone_test(Clock::time_point now, uint64_t& session)
     if (!service_ready()) return service_status();
     const auto id = ++next_session_;
     if (!send_({{"type", "begin"}, {"session", id}, {"microphone_test", true},
-                {"microphone", settings_.microphone}})) return XSL_ENGINE_RESTARTING;
+                {"microphone", settings_.microphone}, {"native_capture", settings_.sidetone}}))
+        return XSL_ENGINE_RESTARTING;
     session = id;
     active_ = Session{microphone_client, id, now, now + 2s, {}};
     return XSL_OK;
@@ -381,11 +384,13 @@ void Broker::accept(InferenceEvent event, const Json& payload, Clock::time_point
         if (model_state_ == XSL_MODEL_READY) {
             actual_compute_ = payload.value("compute", "");
             cpu_fallback_ = payload.value("cpu_fallback", false);
+            reduced_cpu_memory_ = payload.value("reduced_cpu_memory", false);
             last_good_ = settings_.profile;
             if (std::exchange(rollback_pending_, false)) rollback_confirmed_ = true;
         } else {
             actual_compute_.clear();
             cpu_fallback_ = false;
+            reduced_cpu_memory_ = false;
         }
         if (model_state_ == XSL_MODEL_MISSING && !active_) {
             rollback_pending_ = false;
@@ -452,6 +457,7 @@ void Broker::configure(Clock::time_point now) {
     gpu_weight_bytes_ = 0;
     actual_compute_.clear();
     cpu_fallback_ = false;
+    reduced_cpu_memory_ = false;
     last_use_ = now;
     const bool load = ready_ && should_preload();
     model_state_ = !settings_.profile.available() ? XSL_MODEL_MISSING :
@@ -471,7 +477,8 @@ void Broker::send_configuration(Clock::time_point now) {
     const auto& profile = settings_.profile;
     if (send_({{"type", "configure"}, {"generation", generation_}, {"path", profile.path},
                {"sha256", profile.sha256}, {"model", profile.id}, {"preload", should_preload()},
-               {"compute", settings_.compute}}))
+               {"compute", settings_.compute},
+               {"reduce_cpu_memory", settings_.reduce_cpu_memory && profile.supports_reduced_cpu_memory()}}))
         configure_retry_.reset();
     else configure_retry_ = now + 100ms;
 }
@@ -484,10 +491,15 @@ void Broker::set_settings(Settings settings, Clock::time_point now, bool reident
         return;
     }
     const bool audio_changed = settings.prepare_microphone != settings_.prepare_microphone ||
-        settings.microphone != settings_.microphone;
+        settings.microphone != settings_.microphone || settings.sidetone != settings_.sidetone;
     const bool model_changed = settings_.profile.id != settings.profile.id || settings_.profile.path != settings.profile.path ||
         settings_.profile.sha256 != settings.profile.sha256 || settings_.compute != settings.compute ||
         settings_.load != settings.load;
+    const bool resident_cpu_weights_differ = model_state_ == XSL_MODEL_READY && actual_compute_ == "CPU" &&
+        reduced_cpu_memory_ != settings.reduce_cpu_memory;
+    const bool memory_changed = settings_.reduce_cpu_memory != settings.reduce_cpu_memory &&
+        settings.compute == "cpu" && settings.profile.supports_reduced_cpu_memory() &&
+        (resident_cpu_weights_differ || configuration_ != Configuration::confirmed);
     if (settings_.unload != settings.unload && unload_retry_) {
         unload_retry_.reset();
         unload_deadline_.reset();
@@ -497,14 +509,14 @@ void Broker::set_settings(Settings settings, Clock::time_point now, bool reident
     if (model_changed || reidentify) {
         preload_deferred_ = false;
         rollback_pending_ = rollback_confirmed_ = false;
-        configure(now);
     }
+    if (model_changed || reidentify || memory_changed) configure(now);
     if (audio_changed && ready_) configure_audio(now);
 }
 
 void Broker::configure_audio(Clock::time_point now) {
     if (send_({{"type", "prepare_audio"}, {"enabled", settings_.prepare_microphone},
-               {"microphone", settings_.microphone}}))
+               {"microphone", settings_.microphone}, {"native_capture", settings_.sidetone}}))
         audio_retry_.reset();
     else audio_retry_ = now + 100ms;
 }
@@ -523,6 +535,7 @@ void Broker::engine_lost(Clock::time_point now, uint32_t unavailable) {
     gpu_weight_bytes_ = 0;
     actual_compute_.clear();
     cpu_fallback_ = false;
+    reduced_cpu_memory_ = false;
     draining_session_ = 0;
     configure_retry_.reset();
     audio_retry_.reset();

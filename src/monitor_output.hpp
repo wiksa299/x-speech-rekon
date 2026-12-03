@@ -12,12 +12,13 @@ public:
     MonitorOutput();
     ~MonitorOutput();
     AudioOutputs outputs() const;
-    const char* start(uint64_t session, bool radio, bool low_latency);
+    const char* arm(uint64_t session, bool radio, bool low_latency);
+    bool advance();
     void stop();
     void stop(uint64_t session);
     bool playing() const;
     uint64_t session() const;
-    void offer(uint64_t session, std::string_view pcm);
+    void offer(uint64_t session, uint32_t rate, std::string_view pcm);
 
 private:
     struct Stream;

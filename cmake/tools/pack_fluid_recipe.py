@@ -8,7 +8,7 @@ import struct
 from gguf_layout import parse
 
 # Element count and byte count per GGML block for the formats in these files.
-BLOCKS = {0: (1, 4), 1: (1, 2), 8: (32, 34), 10: (256, 84), 12: (256, 144)}
+BLOCKS = {0: (1, 4), 1: (1, 2), 2: (32, 18), 8: (32, 34), 10: (256, 84), 12: (256, 144)}
 INLINE = (1 << 64) - 1
 
 

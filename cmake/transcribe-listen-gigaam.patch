@@ -1,0 +1,248 @@
+--- a/src/arch/gigaam/decoder.h
++++ b/src/arch/gigaam/decoder.h
+@@ -6,6 +6,10 @@
+ 
+ #include <cstdint>
+ #include <vector>
++
++namespace transcribe {
++class PhraseBoost;
++}
+ 
+ namespace transcribe::gigaam {
+ 
+@@ -52,7 +56,8 @@
+                                      int                        T_enc,
+                                      int                        max_symbols_per_step,
+                                      std::vector<int> &         out_tokens,
+-                                     std::vector<int> &         out_frames);
++                                     std::vector<int> &         out_frames,
++                                     const PhraseBoost *        boost = nullptr);
+ 
+ // CTC greedy decode. `encoded` matches the RNN-T layout
+ // ([T_enc * d_model] T-major). The 1×1 Conv1d head reduces to a
+--- a/src/arch/gigaam/decoder.cpp
++++ b/src/arch/gigaam/decoder.cpp
+@@ -8,6 +8,7 @@
+ // host LSTM step reads directly.
+ 
+ #include "decoder.h"
++#include "transcribe-phrase-boost.h"
+ 
+ #include "ggml-backend.h"
+ #include "ggml.h"
+@@ -273,6 +274,19 @@
+     }
+ }
+ 
++// Called only for a non-blank emission. The model still owns the
++// decision to advance time. Batched projection defers the output bias.
++static int biased_emission(const PhraseBoost & boost, int state, float * scores,
++                           int blank, const float * output_bias = nullptr) {
++    if (output_bias) {
++        for (int i = 0; i < blank; ++i) {
++            scores[i] += output_bias[i];
++        }
++    }
++    boost.apply(state, scores, blank, -1);
++    return static_cast<int>(std::max_element(scores, scores + blank) - scores);
++}
++
+ // Run RNN-T greedy decode against the encoder output. `encoded` is a
+ // host-side buffer laid out [T_enc * d_model] in T-major order (each
+ // contiguous d_model-sized chunk is one time step's encoder vector) —
+@@ -286,7 +300,8 @@
+                                      int                        T_enc,
+                                      int                        max_symbols_per_step,
+                                      std::vector<int> &         out_tokens,
+-                                     std::vector<int> &         out_frames) {
++                                     std::vector<int> &         out_frames,
++                                     const PhraseBoost *        boost) {
+     out_tokens.clear();
+     out_frames.clear();
+ 
+@@ -349,6 +364,7 @@
+     constexpr int lookahead_max = 32;
+     int           lookahead     = lookahead_min;
+     int           t             = 0;
++    int           boost_state   = PhraseBoost::root;
+     while (t < T_enc) {
+         if (predictor_dirty) {
+             if (fresh) {
+@@ -380,6 +396,11 @@
+         // Commit the first token and candidate predictor state at its frame.
+         t += offset;
+         int tok = span_tokens[offset];
++        if (boost) {
++            float * scores = span_logits.data() + static_cast<size_t>(offset) * n_class;
++            tok = biased_emission(*boost, boost_state, scores, blank_id, host.joint_out_b.data());
++            boost_state = boost->next(boost_state, tok);
++        }
+         out_tokens.push_back(tok);
+         out_frames.push_back(t);
+         h_cur           = h_next;
+@@ -404,6 +425,10 @@
+                 break;
+             }
+             // A token commits the candidate state and invalidates the cache.
++            if (boost) {
++                tok = biased_emission(*boost, boost_state, logits.data(), blank_id);
++                boost_state = boost->next(boost_state, tok);
++            }
+             out_tokens.push_back(tok);
+             out_frames.push_back(t);
+             h_cur           = h_next;
+--- a/src/arch/gigaam/model.cpp
++++ b/src/arch/gigaam/model.cpp
+@@ -18,8 +18,11 @@
+ #include "transcribe-env.h"
+ #include "transcribe-load-common.h"
+ #include "transcribe-loader.h"
++#include "transcribe-listen-decode.h"
+ #include "transcribe-log.h"
+ #include "transcribe-meta.h"
++#include "transcribe-phrase-boost.h"
++#include "transcribe-prompting.h"
+ #include "weights.h"
+ 
+ #include <algorithm>
+@@ -121,6 +124,10 @@
+         return st;
+     }
+ 
++    set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY,
++                m->variant == "gigaam-v4-e2e-rnnt" && m->hparams.head_kind == HeadKind::RNNT &&
++                m->tok.model_type() == "bpe");
++
+     // Long audio is windowed internally (plan_windows): no practical limit.
+     m->caps.max_audio_ms = 0;
+ 
+@@ -471,6 +478,46 @@
+     out.resize(static_cast<size_t>(T_enc) * D);
+     ggml_backend_tensor_get(enc_t, out.data(), 0, out.size() * sizeof(float));
+     return TRANSCRIBE_OK;
++}
++
++PhraseBoost build_vocabulary_boost(const GigaamModel & model, const transcribe_run_params * params) {
++    PhraseBoost boost;
++    const float weight = listen_vocabulary_boost(params, 3.0f);
++    if (weight <= 0.0f || !has_feature(&model, TRANSCRIBE_FEATURE_VOCABULARY)) {
++        return boost;
++    }
++
++    auto spellings = prompting::terms(params);
++    const auto term_count = spellings.size();
++    for (size_t i = 0; i < term_count; ++i) {
++        auto spelling = spellings[i];
++        if (spelling.empty()) {
++            continue;
++        }
++        char & first = spelling.front();
++        if (first >= 'a' && first <= 'z') {
++            first = static_cast<char>(first - 'a' + 'A');
++        } else if (first >= 'A' && first <= 'Z') {
++            first = static_cast<char>(first - 'A' + 'a');
++        } else {
++            continue;
++        }
++        spellings.push_back(std::move(spelling));
++    }
++
++    std::vector<std::vector<int32_t>> phrases;
++    if (spellings.empty() || model.tok.encode_sentencepiece_bpe_batch(spellings, phrases, true) != TRANSCRIBE_OK) {
++        return boost;
++    }
++    const int blank = model.hparams.joint_n_classes - 1;
++    const auto invalid = [&](int32_t token) {
++        return token < 0 || token >= blank || model.tok.is_unknown(token) || model.tok.is_control(token);
++    };
++    phrases.erase(std::remove_if(phrases.begin(), phrases.end(), [&](const auto & tokens) {
++        return tokens.empty() || std::any_of(tokens.begin(), tokens.end(), invalid);
++    }), phrases.end());
++    boost.build(phrases, weight);
++    return boost;
+ }
+ 
+ // Host-side RNN-T / CTC greedy decode of one utterance's encoder slice,
+@@ -488,7 +535,8 @@
+                                       const float *   encoded,
+                                       int             T_enc,
+                                       int             d_enc,
+-                                      int             utt_index) {
++                                      int             utt_index,
++                                      const PhraseBoost * bias = nullptr) {
+     const int64_t t_dec_start = ggml_time_us();
+ 
+     // Per-utterance encoder-output dump (single-shot == reference; batched ==
+@@ -508,7 +556,7 @@
+ 
+     if (gm->hparams.head_kind == HeadKind::RNNT) {
+         if (auto st = decode_rnnt_greedy(gm->host_decoder, gm->hparams, encoded, T_enc,
+-                                         /*max_symbols=*/10, tokens, frames);
++                                         /*max_symbols=*/10, tokens, frames, bias);
+             st != TRANSCRIBE_OK) {
+             return st;
+         }
+@@ -550,7 +598,7 @@
+ 
+ }  // namespace
+ 
+-transcribe_status run(transcribe_session * session, const float * pcm, int n_samples, const transcribe_run_params *) {
++transcribe_status run(transcribe_session * session, const float * pcm, int n_samples, const transcribe_run_params * params) {
+     if (session == nullptr || pcm == nullptr || n_samples <= 0) {
+         return TRANSCRIBE_ERR_INVALID_ARG;
+     }
+@@ -597,6 +645,10 @@
+     if (mel_n_frames <= 0) {
+         return TRANSCRIBE_ERR_GGUF;
+     }
++
++    const auto boost = build_vocabulary_boost(*gm, params);
++    gc->listen_vocabulary_applied = !boost.empty();
++    const auto * bias = gc->listen_vocabulary_applied ? &boost : nullptr;
+ 
+     // Audio that fits one window runs single-shot. Longer audio is encoded
+     // window by window (plan_windows); each window's kept frames are
+@@ -626,7 +678,7 @@
+                                              static_cast<long long>(gc->enc_host.size()), enc_shape, 2,
+                                              "decoder.rnnt.encoded");
+         }
+-        return decode_and_populate(gc, gm, gc->enc_host.data(), T_enc, D, /*utt_index=*/-1);
++        return decode_and_populate(gc, gm, gc->enc_host.data(), T_enc, D, /*utt_index=*/-1, bias);
+     }
+ 
+     const int64_t      t_enc_start = ggml_time_us();
+@@ -677,7 +729,7 @@
+     gc->t_encode_us = ggml_time_us() - t_enc_start;
+     gc->enc_host    = std::move(stitched);
+ 
+-    return decode_and_populate(gc, gm, gc->enc_host.data(), T_total, D, /*utt_index=*/-1);
++    return decode_and_populate(gc, gm, gc->enc_host.data(), T_total, D, /*utt_index=*/-1, bias);
+ }
+ 
+ // Offline batch (transcribe_run_batch): B utterances through ONE Conformer
+@@ -924,6 +976,14 @@
+     return run_batch_per_utterance(session, pcm, n_samples, n, params);
+ }
+ 
++transcribe_status run_validate(const transcribe_session * session, const transcribe_run_params * params) {
++    return validate_listen_decode(params, false, has_feature(session->model, TRANSCRIBE_FEATURE_VOCABULARY));
++}
++
++bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
++    return slot == TRANSCRIBE_EXT_SLOT_RUN && kind == TRANSCRIBE_EXT_KIND_LISTEN_DECODE;
++}
++
+ }  // namespace
+ 
+ const Arch arch = {
+@@ -937,7 +997,8 @@
+     /*.stream_feed      =*/nullptr,
+     /*.stream_finalize  =*/nullptr,
+     /*.stream_reset     =*/nullptr,
+-    /*.accepts_ext_kind =*/nullptr,
++    /*.accepts_ext_kind =*/accepts_ext_kind,
++    /*.run_validate     =*/run_validate,
+ };
+ 
+ }  // namespace transcribe::gigaam

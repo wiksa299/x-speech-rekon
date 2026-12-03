@@ -1,19 +1,31 @@
 # X‑Speech Listen
 
-Add local push-to-talk speech recognition to your X-Plane plugin through a native C API. X‑Speech Listen is a shared speech recognition service for X‑Plane 12.4.4 or later. It runs Moonshine Small Streaming, Parakeet v2 or v3, Fluid Speech Mini and Pro, and Nemotron 3.5 Streaming on the user's machine. Listen uses the CPU by default. The Windows and Linux x86-64 builds offer Vulkan on compatible GPUs. The macOS arm64 build offers Metal on Apple Silicon.
+Add local push-to-talk speech recognition to your X-Plane plugin through a native C API. X‑Speech Listen is a shared speech recognition service for X‑Plane 12.4.4 or later. It runs Parakeet 110M, Parakeet v2 and v3, GigaAM v4, Fluid Speech Mini and Pro, and Nemotron 3.5 Streaming on the user's machine. Listen uses the CPU by default. The Windows and Linux x86-64 builds offer Vulkan on compatible GPUs. The macOS arm64 build offers Metal on Apple Silicon.
 
 [Install](#install-and-test) · [Integrate with your plugin](#integrate-with-your-x-plane-plugin) · [Build from source](#build-and-test-without-the-simulator) · [Release notes](CHANGELOG.md)
 
 ## Install and test
 
-Download your ZIP and its SHA‑256 file from **Artifacts** on the main branch. The **Windows and Linux x86-64** workflow builds for Windows and for Ubuntu 24.04 or compatible Linux distributions. The **macOS arm64** workflow builds for Apple Silicon with macOS 12 or later as the deployment target. The macOS CI package uses ad hoc signatures. Gatekeeper and real microphone access still need validation in X-Plane on a Mac.
+In GitHub **Actions**, open a successful run for the `main` branch and download the artifact for your platform. It contains the installable ZIP and its SHA‑256 file. The **Windows and Linux x86-64** workflow builds for Windows and for Ubuntu 24.04 or compatible Linux distributions. The **macOS arm64** workflow builds for Apple Silicon with macOS 12 or later as the deployment target. The macOS CI package uses ad hoc signatures. Gatekeeper and real microphone access still need validation in X-Plane on a Mac.
 
 1. Close X‑Plane and extract `X-Speech-Listen` into `Resources/plugins`. To reuse existing models, select their folder in Settings. Extract `X-Speech-Listen-Diagnostic` alongside Listen to try the reference client.
-2. Start X‑Plane and open **Plugins → X-Speech Listen → Settings**. In **Models folder**, click **Browse…** or enter the full path to an existing folder and click **Apply**. Select a model such as Parakeet v3. Listen preselects **Q6_K** when available. **Download** appears if that variant is missing from the models folder. Select **Use this model** when the variant is available.
+2. Start X‑Plane and open **Plugins → X-Speech Listen → Settings**. In **Models Folder**, click **Browse…** or enter the full path to an existing folder and click **Apply**. Select a model such as Parakeet v3. Listen preselects **Q6_K** when available, then **Q8_0** if offered, and otherwise the first catalog variant. **Download** appears if the selected variant is missing from the models folder. Select **Use this model** when the variant is available.
 3. Open **Test**. Try **Test the built-in recording** or **Choose a WAV file…** with a recording of up to 30 seconds. Use **Hold to talk** to test your microphone. Results appear under **Transcript**.
 4. To test inter-plugin PTT with the diagnostic client, bind `xspeech_listen/diagnostic/ptt` in X‑Plane. Open its diagnostic window, hold the binding while speaking, and release it to see the transcript and model identity.
 
-For English-only recognition, select **Parakeet v2**. Q4_K_M, Q6_K and Q8_0 are available. The built-in test uses English for English-only models. For multilingual models, it uses French or Spanish when X‑Plane uses that language and English otherwise. A language selected explicitly for Nemotron takes precedence.
+For English-only recognition, try **Parakeet v2** or the smaller **Parakeet 110M**. The built-in test uses English for English-only models and GigaAM v4. For the other multilingual models, it uses French or Spanish when X‑Plane uses that language and English otherwise. A language selected explicitly for Nemotron takes precedence.
+
+| Model | Recognition languages | Quantizations | Decoding paths |
+| --- | --- | --- | --- |
+| Parakeet 110M | English | Q4_K_M, Q6_K, Q8_0 | 1–4 |
+| Parakeet v2 | English | Q4_K_M, Q6_K, Q8_0 | 1–4 |
+| Parakeet v3 | Multilingual | Q4_K_M, Q6_K, Q8_0 | 1–4 |
+| GigaAM v4 | English and Russian, automatically selected | Q4_K_M, Q6_K, Q8_0 | 1–4 |
+| Fluid Speech Mini | English | Mixed Q2_K/Q4_K | 1–4 |
+| Fluid Speech Pro | Multilingual | Q4_K, Q8_0 | 1–4 |
+| Nemotron 3.5 Streaming | Multilingual, with optional English, French or Spanish selection | Q4_K_M, Q6_K, Q8_0 | 1, with optional early decoding |
+
+Model downloads are pinned in the [catalog](assets/catalog.json). See the [model notices](assets/MODEL-NOTICES.md) for sources and credits.
 
 ## Integrate with your X-Plane plugin
 
@@ -219,7 +231,7 @@ The datarefs return zero while the provider is disabled. Their names are also de
 
 ## Settings and troubleshooting
 
-Open the **Microphone** tab. Pick an input or follow the system default. **Microphone Check** runs a guided ten-second test using the same capture path as push-to-talk and works without a speech model. It shows the peak and average voice level in dBFS and flags a weak signal or clipping. Adjust input gain in your operating system and run the test again. **Play recording** uses the default audio output. Listen discards the recording when you leave the tab, close the window, change input or start another test.
+Open the **Microphone** tab. Pick an input or follow the system default. **Microphone Check** runs a guided ten-second test using the same capture path as push-to-talk and works without a speech model. It reports the peak for the whole recording and the RMS level for detected speech, both in dBFS. It also flags a weak signal or clipping. Adjust input gain in your operating system and run the test again. **Play recording** uses the default audio output. Listen discards the recording when you leave the tab, close the window, change input or start another test.
 
 Under **Settings → Interface Language**, choose **Follow X-Plane** (default) or select a language by name. Listen ships English, French and Spanish. The provider and Diagnostic menus and panels switch immediately, including during a PTT session. The choice is saved in X-Plane’s preferences. Recognition language and the built-in test recording keep their own selection rules.
 
@@ -231,31 +243,35 @@ Listen saves confirmed changes to `x-speech-listen.json` in a separate process, 
 
 The **Engine** panel shows the helper's status, the inference engine name and any known reason for a failure. The red **Disable engine** and green **Enable engine** actions change the saved engine state across simulator sessions. **Suspend** stops it for the current plugin session. **Restart engine** restarts the helper while retaining the active profile, subscriptions and activity history. It is also available during model preload. If a preload stalls for 60 seconds, Listen restarts the helper and loads that model on the next use. The saved preload preference is kept. The reason appears in Diagnostics until you reselect the model or restart the engine. The compute selector lists CPU and detected Vulkan or Metal devices. In CPU mode, the selected number of threads applies from the next transcription without restarting the engine or reloading a loaded model.
 
-After repeated failures, Listen spaces automatic restarts by up to eight seconds. Ten seconds of stable service restore the initial retry delay. **Restart engine** is available during this wait. The provider reports the service as unavailable while it waits to retry.
+For Parakeet 110M, Parakeet v2/v3 and Nemotron, **CPU memory** offers **Prioritize speed** (default) or **Reduce RAM usage**. The second mode keeps compatible pointwise weights in F16 and can increase transcription time. It uses the same GGUF files. After any current request finishes, the running engine unloads the model. It reloads immediately with **On engine start**, or on the next transcription with **On first use**. The saved setting also applies if a GPU falls back to CPU.
+
+Switching compute devices reconfigures the model. The Engine panel shows **Preparing recognition…** while a running helper applies a configuration or completes a pending unload. **Restarting engine…** indicates a manual restart or automatic recovery. After repeated failures, Listen spaces automatic restarts by up to eight seconds. Ten seconds of stable service restore the initial retry delay. **Restart engine** is available during this wait.
 
 **Engine RAM (model included)** shows the helper's physical memory use, including mapped model pages already in RAM. On Windows this is the process working set. CPU inference can bring additional mapped pages into RAM on the first transcription. The Engine and Diagnostics panels share a sample taken every two seconds while the window is open. They also refresh it after model state changes and successful transcriptions. GPU mode shows estimated dedicated VRAM or shared GPU allocations for the helper when the backend can report them. Shared GPU memory can overlap with resident RAM. When allocation data is unavailable, the panels can show the estimated size of model weights placed on that GPU. A dash indicates an unavailable reading.
 
 **Diagnostics → Last test timings** shows the most recent successful test with its model, quantization and effective compute device. The loading time includes file verification and any model preparation. Audio preparation, encoding and decoding use the timings reported by the engine. Missing measurements appear as dashes. **Copy diagnostics** includes these readings.
 
-The **Models** panel shows the model's load state and identifies the model in memory. The description below the selector lists the selected model's languages, features and resource class for the chosen quantization. The resource class comes from the peak RAM measured for the catalog file in a Linux CPU benchmark. **Use this model** appears when you select a different model, quantization or file. It also lets you retry a model after a failed load, including when a replacement has the same filename. Load and unload policy changes apply automatically. The **Inactivity (minutes)** slider appears with **After inactivity** and applies the selected delay when you release the slider. At startup, Listen looks for the selected model and quantization in the current folder even if the file moved. If needed, it verifies the last working selection before trying another compatible file. It can also restore the last working model after a model fails to load.
+The **Models** panel shows the model's load state and identifies the model in memory. The description below the selector lists the selected model's languages, features and resource class for the chosen quantization. The resource class comes from the peak RAM measured for the catalog file in a Linux CPU benchmark. **Use this model** appears when you select a different model, quantization or file. It also lets you retry a model after a failed load, including when a replacement has the same filename. Load and unload policy changes apply automatically. With **On engine stop**, the model stays loaded until the engine stops. The **Inactivity (minutes)** slider appears with **After inactivity** and applies the selected delay when you release the slider. At startup, Listen looks for the selected model and quantization in the current folder even if the file moved. If needed, it verifies the last working selection before trying another compatible file. It can also restore the last working model after a model fails to load.
 
-Under **Recognition**, set **Lexical bias** to **Enabled** to use the requesting plugin's vocabulary. **Weight** controls how strongly compatible models favor it. **Restore default** restores the selected model’s default weight. Select **Disabled** to disable both weight controls while keeping the saved weight. A weight of zero disables bias. Moonshine Small defaults to bias off. In **Decoding paths**, select **1** for greedy decoding or **2–4** for a beam on Parakeet v2/v3 and Fluid. A wider beam can return additional ranked hypotheses and take longer. Moonshine Small and Nemotron support **Early decoding**, which starts while you speak. Turn it off to use a caller's lexicon.
+Under **Recognition**, set **Lexical bias** to **Enabled** to use the requesting plugin's vocabulary. **Weight** controls how strongly the Parakeet, GigaAM and Fluid models favor it. **Restore default** restores the model’s default weight. Select **Disabled** to disable both weight controls while keeping the saved weight. A weight of zero disables bias. On models that offer **Decoding paths**, **1** uses greedy decoding and **2–4** use beam search. A wider beam can return additional ranked hypotheses and take longer. Nemotron uses a fixed bias weight when **Early decoding** is off. Turning on early decoding starts transcription while you speak and disables lexical bias.
 
-You can paste a path from the system clipboard into **Models folder**. While the draft differs from the active folder, Listen shows the active path between the field and the buttons. The new path becomes active after **Apply** and a successful scan.
+Listen disables GigaAM's CPU keep-warm thread by default during Vulkan encoding to reduce CPU use alongside X-Plane. For troubleshooting, launch the simulator with `TRANSCRIBE_GIGAAM_NO_KEEP_WARM=0` to enable it on GPU or `TRANSCRIBE_GIGAAM_NO_KEEP_WARM=1` to disable it on all GPU backends.
 
-Fluid Speech Mini downloads from FluidVoice. **Fluid Speech Pro Q8_0** downloads the [CrispASR conversion](https://huggingface.co/cstr/fluid-speech-pro-GGUF) with the residual encoder block and normal transcription. Existing FluidVoice Pro files remain usable. Download the new file from **Models**, then select **Use this model** to switch. Listen can reuse the scan result when the Fluid file is still the same. It verifies the GGUF before loading and prepares a compatible temporary copy. This requires temporary disk space roughly equal to the download size. The temporary copy is reused until the model file changes or the engine exits. Listen cleans up the engine’s temporary folder during shutdown and restart, including after a forced stop. A failed integrity check leaves the damaged file in place and keeps the download available. A verified download uses a distinct filename when needed.
+You can paste a path from the system clipboard into **Models Folder**. While the draft differs from the active folder, Listen shows the active path between the field and the buttons. The new path becomes active after **Apply** and a successful scan.
+
+Fluid Speech Mini downloads the mixed **Q2_K/Q4_K** weights published by FluidVoice. **Fluid Speech Pro** offers the [CrispASR conversions](https://huggingface.co/cstr/fluid-speech-pro-GGUF) in **Q4_K** and **Q8_0** with the residual encoder block and normal transcription. Existing FluidVoice Pro files remain usable. To switch, download the file from **Models**, then select **Use this model**. Listen can reuse the scan result when the Fluid file is still the same. It verifies the GGUF before loading and prepares a compatible temporary copy. This requires temporary disk space roughly equal to the download size. The temporary copy is reused until the model file changes or the engine exits. Listen cleans up the engine’s temporary folder during shutdown and restart, including after a forced stop. A failed integrity check leaves the damaged file in place and keeps the download available. A verified download uses a distinct filename when needed.
 
 Listen removes its abandoned download file when it next scans that models folder or starts another download there. The scan leaves active downloads alone. It also removes partial files from older Listen builds if they match a catalog filename and have been untouched for at least 24 hours.
 
-A download can continue as long as it reports new bytes. Listen cancels it after 30 minutes without progress. Repeated scans reuse verification for unchanged Fluid files in the same folder and catalog.
+A download can continue as long as it reports new bytes. Listen cancels it after 30 minutes without progress.
 
 Enable **Microphone → Microphone Indicator → Show in flight** for a movable indicator inside X‑Plane. It shows **Idle**, **Waiting for audio** after a PTT request starts, or **Capture** once audio arrives. The window is compact when the requester name is hidden. Set **Background opacity** and **Border opacity** independently. At 0% for both, the icon and status text remain visible. Listen saves the indicator position and settings.
 
 Enable **Prepare microphone in advance** under **Microphone → Audio Input** to initialize the shared audio device ahead of PTT. This option is off by default. Listen starts the stream for the take and stops it between takes. When using the system default, Listen checks that the prepared input still matches it before each take. If the default changed or preparation fails, Listen opens the input on demand. The timing improvement and microphone-use indicator depend on your device and driver.
 
-Select **Enable monitoring** under **Microphone → Monitoring** to hear your own microphone on the selected X-Plane output while holding PTT. When the main and radio outputs use distinct devices, **Radio** is selected by default and **Main audio** is available as an explicit choice. A shared device appears as **X-Plane**. Monitoring is off by default.
+Select **Enable monitoring** under **Microphone → Monitoring** to hear your own microphone on the selected X-Plane output while holding PTT. Listen opens the microphone at its native sample rate when possible and uses that stream for monitoring. Recognition receives a separate 16 kHz stream. If opening the native format fails, capture falls back to 16 kHz. When the main and radio outputs use distinct devices, **Radio** is selected by default and **Main audio** is available as an explicit choice. A shared device appears as **X-Plane**. Monitoring is off by default.
 
-**Monitoring mode** defaults to **Standard**. **Low latency** requests a shorter buffer for the FMOD stream. **Diagnostics → Last microphone monitoring** reports the route and mode for the last PTT. If X-Plane cannot start or maintain playback on the selected route, Listen continues recognition and reports **Capture only · monitoring unavailable**. Record the microphone and headset output together to measure the round-trip latency of either mode.
+**Monitoring mode** defaults to **Standard**. **Low latency** requests a shorter FMOD decode buffer. The selected output's mixer sets a minimum size, so both modes can use the same buffer on some devices. If the mixer timing is unavailable, Listen uses the standard buffer size. Playback builds a small reserve of microphone audio before starting or resuming after a gap, and plays silence while that reserve fills. **Diagnostics → Last microphone monitoring** reports the route and selected mode for the last PTT. If X-Plane cannot start or maintain playback on the selected route, Listen continues recognition and reports **Capture only · monitoring unavailable**. Measure round-trip latency by recording the microphone and headset output together.
 
 For headsets with built-in sidetone, turn off Listen's software monitoring to hear only the headset's local microphone feedback. Using both can make your voice sound distant or doubled.
 
@@ -265,8 +281,6 @@ Select a Vulkan adapter under **Settings → Engine → Compute device** to try 
 
 On an Apple Silicon Mac, install the standard macOS ZIP and choose **Metal · GPU name** in **Compute device**. The helper bundle includes precompiled Metal shaders. The **Engine** panel reports CPU fallback if the model cannot load on the selected GPU.
 
-Nemotron 3.5 Streaming is available in Q4_K_M, Q6_K and Q8_0. It detects the language by default and can be set to English, French or Spanish. **Early decoding** starts transcription while PTT is held.
-
 ## Add an interface language
 
 The provider and Diagnostic share the UTF-8 JSON files in `X-Speech-Listen/locales/`. To add Italian, for example, copy `en.json` to `it.json`, translate the values and add `"it": "Italiano"` to `catalog.json`. Keep the keys unchanged. Preserve each formatted string’s `%u` arguments in order, and keep ImGui identifiers out of translations. The bundled fonts cover Latin, Greek and Cyrillic characters. Other scripts may require additional font coverage.
@@ -275,7 +289,7 @@ Reload the plugins to discover new catalog entries. A language registered under 
 
 ## Build and test without the simulator
 
-On Linux, you need CMake 3.24 or later, Ninja, a C++17 compiler, and the development packages for libcurl and OpenSSL. On Windows, use the Visual Studio 2022 generator targeting x64. CMake fetches pinned dependencies into the build directory. Use `FETCHCONTENT_SOURCE_DIR_<NAME>` to point to a local copy of a dependency.
+You need CMake 3.24 or later and Git. On Linux, use Ninja, a C++17 compiler, pkg-config, and the development packages for libcurl and OpenSSL. On Windows, use the Visual Studio 2022 generator targeting x64. CMake fetches pinned dependencies into the build directory. Use `FETCHCONTENT_SOURCE_DIR_<NAME>` to point to a local copy of a dependency.
 
 On Apple Silicon, use the Xcode and Metal toolchains. Metal is enabled by default for a native arm64 build. `-DXSL_METAL=OFF` builds a CPU-only helper. The packaged helper executable is at `X-Speech-Listen/bin/xsl-engine.app/Contents/MacOS/xsl-engine`. Use `--compute metal` with `xsl-check` on a physical Mac to test a model on the GPU.
 
@@ -285,16 +299,17 @@ cmake --build build/dev
 ctest --test-dir build/dev --output-on-failure
 ```
 
-The pinned public transcribe.cpp source is built with the two bundled patches in `cmake/`. CMake applies them with Git in a build-directory copy. Editing either patch triggers reconfiguration and updates the compiled sources. Use a clean upstream tree for a local transcribe.cpp override when editing the patches.
+Listen pins upstream transcribe.cpp in [CMakeLists.txt](CMakeLists.txt). [ApplyTranscribeListen.cmake](cmake/ApplyTranscribeListen.cmake) applies Listen's engine patches in order to a build-directory copy with Git. Changes to any of these patches trigger CMake reconfiguration. `FETCHCONTENT_SOURCE_DIR_TRANSCRIBE` accepts the pinned upstream tree or a local fork with the same patch set already applied.
 
 Use the helper to download or verify the catalog model variants and test file transcription and WAV-driven PTT.
 
 ```sh
 build/dev/xsl-check --engine build/dev/xsl-engine --catalog assets/catalog.json \
-  --models /path/to/models --fetch --wav assets/test-en.wav --expect-reference
+  --models /path/to/models --profile parakeet-tdt_ctc-110m/Q6_K \
+  --fetch --wav assets/test-en.wav --expect-reference
 ```
 
-Add `-DXSL_TEST_MODELS=/path/to/models` when configuring CMake to include that test in CTest. With `--expect-reference`, the result must include heading 270 and gear down from the bundled English sample. For arbitrary WAVs or a real microphone, omit that option. Use `--mic --profile parakeet-tdt-0.6b-v3/Q8_0` to test a real microphone. The other tests run without a microphone or X‑Plane. The Windows build uses native file dialogs and the system clipboard. On Linux, the WAV picker uses Zenity or KDialog and copying diagnostics uses `wl-copy` on Wayland or `xclip` on X11, when available.
+Add `-DXSL_TEST_MODELS=/path/to/models` when configuring CMake to add the catalog transcription test to CTest. With `--expect-reference`, the result must include heading 270 and gear down from the bundled English sample. For arbitrary WAVs, omit that option. To test a real microphone, keep `--wav assets/test-en.wav` and add `--mic` in place of `--expect-reference`. The WAV checks file transcription first, then the tool prompts you to speak for the PTT test. The regular CTest suite runs without a microphone or X‑Plane. The Windows build uses native file dialogs and the system clipboard. On Linux, the WAV picker uses Zenity or KDialog and copying diagnostics uses `wl-copy` on Wayland or `xclip` on X11, when available.
 
 On an AVX2-capable Linux development machine, the tested configuration uses `-DXSL_LINUX_AVX2=ON`. Build with `-DXSL_VULKAN=ON` and provide Vulkan headers, the loader library, `glslc` and the SPIRV-Headers CMake package. Pass `--compute vulkan` to `xsl-check` to test the first detected adapter. The Windows ZIP automatically selects a compatible ggml CPU backend. The generic backend can exceed the transcription time limits on slower processors.
 

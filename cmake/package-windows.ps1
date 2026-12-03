@@ -80,15 +80,19 @@ foreach ($profile in $profiles) {
 }
 
 $englishWav = Join-Path $plugin 'test-en.wav'
-$moonshine = $defaultByModel['moonshine-streaming-small']
+$fallbackProfile = $defaultByModel['parakeet-tdt_ctc-110m']
 Write-Host 'Checking model discovery and CPU fallback'
-& $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --verify-files --profile $moonshine --compute vulkan/ci-unavailable
+& $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --verify-files --profile $fallbackProfile --compute vulkan/ci-unavailable --beam 3
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 foreach ($profile in $profiles) {
-    if ($profile -eq $moonshine) { continue } # Already exercised above.
+    if ($profile -eq $fallbackProfile) { continue } # Already exercised above.
     Write-Host "Testing file transcription and PTT for $profile"
     $options = @()
-    if ($profile -like 'fluid-speech-*') { $options = @('--beam', '3') }
+    if ($profile -like 'fluid-speech-*' -or $profile -like 'parakeet-tdt_ctc-110m/*') {
+        $options = @('--beam', '3')
+    } elseif ($profile -like 'gigaam-v4-e2e-rnnt/*') {
+        $options = @('--beam', '3', '--expect-ranked')
+    }
     & $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --profile $profile @options
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }

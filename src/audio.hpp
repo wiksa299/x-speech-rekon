@@ -51,6 +51,7 @@ struct AudioInput {
     std::string microphone;
     bool monitoring = false;
     bool low_latency = false;
+    bool native_capture = false;
 };
 
 class MicrophoneCapture {
@@ -65,7 +66,7 @@ public:
     void record(Recording& target, const AudioInput& input, const fs::path& injection, float monitor_gain,
                 const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
                 const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report,
-                const std::function<void(const float*, size_t)>& monitor);
+                const std::function<void(uint32_t, const float*, size_t)>& monitor);
 
 private:
     struct Device;

@@ -45,7 +45,6 @@ struct CaptureState {
     Recording& target;
     const std::atomic<bool>& released;
     const std::atomic<bool>& cancelled;
-    float monitor_gain;
     MonitorRing<float>* monitor = nullptr;
     uint32_t monitor_rate = 0;
     std::atomic<float> interval_peak{0};
@@ -111,19 +110,10 @@ struct CaptureEndpoint {
     std::atomic<bool> invalidated{false};
 };
 
-void capture_callback(ma_device* device, void* output, const void* samples, ma_uint32 count) {
+void capture_callback(ma_device* device, void*, const void* samples, ma_uint32 count) {
     auto& endpoint = *static_cast<CaptureEndpoint*>(device->pUserData);
     auto* state = endpoint.active.load(std::memory_order_acquire);
-    const auto* input = static_cast<const float*>(samples);
-    if (state) state->collect(input, count);
-    if (!output) return;
-    auto* playback = static_cast<float*>(output);
-    if (!state || !input || state->released || state->cancelled) {
-        std::fill_n(playback, count, 0.0f);
-        return;
-    }
-    for (ma_uint32 i = 0; i < count; ++i)
-        playback[i] = std::clamp(input[i], -1.0f, 1.0f) * state->monitor_gain;
+    if (state) state->collect(static_cast<const float*>(samples), count);
 }
 
 void notify_callback(const ma_device_notification* notification) {
@@ -333,8 +323,7 @@ struct MicrophoneCapture::Device {
 
     bool matches(const AudioInput& requested) {
         if (!opened || endpoint.invalidated || input.microphone != requested.microphone ||
-            input.monitoring != requested.monitoring || input.native_capture != requested.native_capture ||
-            (input.monitoring && input.low_latency != requested.low_latency))
+            input.native_capture != requested.native_capture)
             return false;
         if (!input.microphone.empty()) return true;
         const auto current = default_microphone();
@@ -350,7 +339,7 @@ struct MicrophoneCapture::Device {
                 if (!chosen) return false;
                 prepared_default = chosen;
             }
-        } else if (!input.microphone.empty()) {
+        } else {
             ma_device_info* devices = nullptr;
             ma_uint32 count = 0;
             if (ma_context_get_devices(&context.value, nullptr, nullptr, &devices, &count) == MA_SUCCESS) {
@@ -361,21 +350,15 @@ struct MicrophoneCapture::Device {
             if (!chosen) return false;
         }
 
-        const auto try_device = [&](ma_device_type type, ma_uint32 rate, bool low_latency) {
+        const auto try_device = [&](ma_uint32 rate) {
             if (state && (state->released || state->cancelled)) return false;
-            auto config = ma_device_config_init(type);
+            auto config = ma_device_config_init(ma_device_type_capture);
             config.capture.pDeviceID = chosen ? &*chosen : nullptr;
-            config.capture.shareMode = config.playback.shareMode = ma_share_mode_shared;
-            config.capture.format = config.playback.format = ma_format_f32;
-            config.capture.channels = config.playback.channels = 1;
+            config.capture.shareMode = ma_share_mode_shared;
+            config.capture.format = ma_format_f32;
+            config.capture.channels = 1;
             config.sampleRate = rate;
-            config.periodSizeInMilliseconds = low_latency ? 5 : 10;
-            if (low_latency) {
-                config.periods = 2;
-                config.performanceProfile = ma_performance_profile_low_latency;
-                config.noFixedSizedCallback = MA_TRUE;
-                config.wasapi.usage = ma_wasapi_usage_pro_audio;
-            }
+            config.periodSizeInMilliseconds = 10;
             config.dataCallback = capture_callback;
             config.notificationCallback = notify_callback;
             config.pUserData = &endpoint;
@@ -389,30 +372,11 @@ struct MicrophoneCapture::Device {
                 close();
                 return false;
             }
-            if (input.monitoring) {
-                const bool duplex = type == ma_device_type_duplex;
-                monitoring = {low_latency ? "low_latency" : duplex ? "standard" : "capture_only",
-                              input.low_latency ? !low_latency : !duplex, device.sampleRate,
-                              device.playback.internalSampleRate, device.playback.internalPeriodSizeInFrames};
-            }
             return true;
         };
 
-        if (input.monitoring && input.low_latency) {
-            ma_device_info output{};
-            if (ma_context_get_device_info(&context.value, ma_device_type_playback, nullptr, &output) == MA_SUCCESS) {
-                for (ma_uint32 i = 0; i < output.nativeDataFormatCount; ++i) {
-                    const auto& format = output.nativeDataFormats[i];
-                    if (format.sampleRate && !(format.flags & MA_DATA_FORMAT_FLAG_EXCLUSIVE_MODE)) {
-                        if (try_device(ma_device_type_duplex, format.sampleRate, true)) return true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (input.monitoring && try_device(ma_device_type_duplex, sample_rate, false)) return true;
-        if (input.native_capture && try_device(ma_device_type_capture, 0, false)) return true;
-        return try_device(ma_device_type_capture, sample_rate, false);
+        if (input.native_capture && try_device(0)) return true;
+        return try_device(sample_rate);
     }
 
     bool start(CaptureState& state) {
@@ -439,7 +403,6 @@ struct MicrophoneCapture::Device {
     ma_device device{};
     CaptureEndpoint endpoint;
     std::optional<ma_device_id> prepared_default;
-    CaptureMonitoring monitoring;
     bool opened = false;
 };
 
@@ -457,12 +420,12 @@ void MicrophoneCapture::prepare(const AudioInput& input) {
     if (device->open()) prepared_ = std::move(device);
 }
 
-void MicrophoneCapture::record(Recording& target, const AudioInput& input, const fs::path& injection, float monitor_gain,
+void MicrophoneCapture::record(Recording& target, const AudioInput& input, const fs::path& injection,
                               const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
-                              const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report,
+                              const std::function<void(float, bool, size_t, const std::string&)>& report,
                               const std::function<void(uint32_t, const float*, size_t)>& monitor) {
     struct CloseFlag { Recording& value; ~CloseFlag() { value.closed = true; } } close{target};
-    CaptureState state{target, released, cancelled, monitor_gain};
+    CaptureState state{target, released, cancelled};
     MonitorRing<float> monitor_queue;
     state.monitor = monitor ? &monitor_queue : nullptr;
     std::vector<float> monitor_packet(monitor ? monitor_packet_frames(max_monitor_rate) : 0);
@@ -484,7 +447,7 @@ void MicrophoneCapture::record(Recording& target, const AudioInput& input, const
             for (size_t offset = 0; offset < samples.size() && !released && !cancelled; offset += block) {
                 state.collect(samples.data() + offset, std::min(block, samples.size() - offset));
                 if (!started && target.count) {
-                    report(target.level, true, target.count, {}, {});
+                    report(target.level, true, target.count, {});
                     started = true;
                 }
                 publish_monitor();
@@ -496,7 +459,7 @@ void MicrophoneCapture::record(Recording& target, const AudioInput& input, const
         const auto samples = read_wav(injection);
         if (samples.empty()) { target.error = XSL_BAD_REQUEST; return; }
         state.append(samples.data(), samples.size());
-        if (target.count) report(target.level, true, target.count, {}, {});
+        if (target.count) report(target.level, true, target.count, {});
         if (target.microphone_test) return;
         while (!released && !cancelled) std::this_thread::sleep_for(5ms);
         return;
@@ -539,7 +502,7 @@ void MicrophoneCapture::record(Recording& target, const AudioInput& input, const
         if (count && (!started || now >= next_level)) {
             const auto level = target.microphone_test ? state.interval_peak.exchange(0, std::memory_order_relaxed) :
                 target.level.load(std::memory_order_relaxed);
-            report(level, !started, count, target.microphone_test ? active->device.capture.name : "", active->monitoring);
+            report(level, !started, count, target.microphone_test ? active->device.capture.name : "");
             started = true;
             next_level = now + 100ms;
         }

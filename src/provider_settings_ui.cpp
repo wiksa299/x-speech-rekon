@@ -296,7 +296,7 @@ bool Provider::draw_models() {
     const auto candidate = installed.empty() ? candidate_path() : installed;
     if (artifact) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%.1f %s · %s", artifact->at("bytes").get<double>() / 1000000.0,
+        ImGui::TextWrapped("%.0f %s · %s", artifact->at("bytes").get<double>() / 1000000.0,
             tr("mb"),
             installed.empty() ? tr("not_installed") :
                                 tr("found_locally"));

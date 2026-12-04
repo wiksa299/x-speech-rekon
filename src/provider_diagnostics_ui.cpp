@@ -1,7 +1,6 @@
 #include "provider.hpp"
 #include "localization.hpp"
 
-#include "desktop.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -147,11 +146,7 @@ std::vector<Provider::DisplayField> Provider::diagnostic_fields() const {
 void Provider::draw_diagnostic() {
     const auto fields = diagnostic_fields();
     const auto timings = last_test_timing_fields();
-    if (clipboard_copy_.valid() && clipboard_copy_.wait_for(0ms) == std::future_status::ready) {
-        try { clipboard_result_ = clipboard_copy_.get(); }
-        catch (const std::exception&) { clipboard_result_ = false; }
-    }
-    ImGui::BeginDisabled(clipboard_copy_.valid());
+    ImGui::BeginDisabled(window_.clipboard_busy());
     if (ImGui::Button(ui_label("copy_diagnostics"))) {
         std::string report;
         for (const auto& field : fields) report += field.label + ": " + field.value + "\n";
@@ -168,18 +163,11 @@ void Provider::draw_diagnostic() {
                     activity_status(incident.status, incident.stage, incident.source) + "\n";
             }
         }
-        clipboard_result_.reset();
-        try {
-            clipboard_copy_ = std::async(std::launch::async, [report = std::move(report)] {
-                return copy_clipboard_text(report);
-            });
-        } catch (const std::system_error&) {
-            clipboard_result_ = false;
-        }
+        window_.copy_diagnostics(std::move(report));
     }
     ImGui::EndDisabled();
-    if (clipboard_result_) {
-        const bool copied = *clipboard_result_;
+    if (const auto copy_result = window_.diagnostic_copy_result()) {
+        const bool copied = *copy_result;
         wrapped_text(copied ? TextTone::muted : TextTone::error,
             tr(copied ? "copied" : "could_not_copy_to_the_system_clipboard"));
     }

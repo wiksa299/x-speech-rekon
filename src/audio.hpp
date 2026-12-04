@@ -39,18 +39,8 @@ private:
     std::unique_ptr<Device> device_;
 };
 
-struct CaptureMonitoring {
-    const char* mode = nullptr;
-    bool fallback = false;
-    uint32_t stream_rate = 0;
-    uint32_t output_rate = 0;
-    uint32_t output_period_frames = 0;
-};
-
 struct AudioInput {
     std::string microphone;
-    bool monitoring = false;
-    bool low_latency = false;
     bool native_capture = false;
 };
 
@@ -63,9 +53,9 @@ public:
 
     void prepare(const AudioInput& input);
     void reset();
-    void record(Recording& target, const AudioInput& input, const fs::path& injection, float monitor_gain,
+    void record(Recording& target, const AudioInput& input, const fs::path& injection,
                 const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
-                const std::function<void(float, bool, size_t, const std::string&, const CaptureMonitoring&)>& report,
+                const std::function<void(float, bool, size_t, const std::string&)>& report,
                 const std::function<void(uint32_t, const float*, size_t)>& monitor);
 
 private:

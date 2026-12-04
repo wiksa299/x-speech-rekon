@@ -1,5 +1,7 @@
 #pragma once
 
+#include "desktop.hpp"
+
 #include <XPLMDisplay.h>
 #include <imgui.h>
 
@@ -7,7 +9,6 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
-#include <future>
 #include <optional>
 #include <set>
 #include <string>
@@ -56,6 +57,9 @@ public:
     void transcript(const char* text) const;
     void include_glyphs(std::string_view text);
     void edit_text(const char* label, const char* hint, std::string& value);
+    void copy_diagnostics(std::string report);
+    bool clipboard_busy() const { return clipboard_.busy(); }
+    std::optional<bool> diagnostic_copy_result() const { return diagnostic_copy_result_; }
     void set_font_scale(float scale) { font_scale_ = scale; }
     void set_drag_area(int height, int reserved_right = 0) { drag_height_ = height; reserved_right_ = reserved_right; }
     void enable_resize_grips() { resize_grips_ = true; }
@@ -91,8 +95,9 @@ private:
     ImGuiContext* imgui_ = nullptr;
     ImFont* heading_font_ = nullptr;
     ImFont* transcript_font_ = nullptr;
-    std::shared_future<bool> clipboard_copy_;
-    std::future<std::optional<std::string>> clipboard_read_;
+    ClipboardTask clipboard_;
+    bool clipboard_pasting_ = false, copying_diagnostics_ = false;
+    std::optional<bool> diagnostic_copy_result_;
     std::optional<std::string> paste_text_;
     ImGuiID paste_field_ = 0;
     const char* clipboard_notice_ = nullptr;

@@ -1,5 +1,4 @@
 #include "window.hpp"
-#include "desktop.hpp"
 #include "localization.hpp"
 
 #include <XPLMPanelGraphics.h>
@@ -131,7 +130,8 @@ bool begin_scroll_page(const char* id) {
 
 Window::Window(std::function<void()> draw, int width, int height, const std::filesystem::path& fallback_font,
                XPLMWindowDecoration decoration, bool section_headings, int minimum_width)
-    : draw_content_(std::move(draw)), fallback_font_(fallback_font), section_headings_(section_headings) {
+    : draw_content_(std::move(draw)), fallback_font_(fallback_font), section_headings_(section_headings),
+      clipboard_(fallback_font.parent_path() / "bin" / "xsl-engine.exe") {
     const auto previous = ImGui::GetCurrentContext();
     imgui_ = ImGui::CreateContext();
     ImGui::SetCurrentContext(previous);
@@ -145,13 +145,7 @@ Window::Window(std::function<void()> draw, int width, int height, const std::fil
         platform.Platform_ClipboardUserData = this;
         platform.Platform_SetClipboardTextFn = [](ImGuiContext* context, const char* text) {
             auto& window = *static_cast<Window*>(context->PlatformIO.Platform_ClipboardUserData);
-            if (window.clipboard_copy_.valid()) {
-                window.show_clipboard_error("could_not_copy_to_the_system_clipboard");
-                return;
-            }
-            try {
-                window.clipboard_copy_ = std::async(std::launch::async, copy_clipboard_text, std::string(text)).share();
-            } catch (const std::exception&) {
+            if (!window.clipboard_.start(std::string(text))) {
                 window.show_clipboard_error("could_not_copy_to_the_system_clipboard");
             }
         };
@@ -325,33 +319,40 @@ void Window::edit_text(const char* label, const char* hint, std::string& value) 
 }
 
 void Window::start_paste() {
-    if (clipboard_read_.valid() || paste_field_) return;
+    if (clipboard_pasting_ || paste_field_) return;
     const auto field = ImGui::GetActiveID();
     if (!ImGui::GetInputTextState(field)) return;
-    try {
-        clipboard_read_ = std::async(std::launch::async, [copy = clipboard_copy_]() -> std::optional<std::string> {
-            if (copy.valid() && !copy.get()) return std::nullopt;
-            return paste_clipboard_text();
-        });
+    if (clipboard_.busy()) {
+        // Defer this paste until the pending copy has reached the clipboard.
         paste_field_ = field;
-    } catch (const std::exception&) {
+    } else if (clipboard_.start(std::nullopt)) {
+        clipboard_pasting_ = true;
+        paste_field_ = field;
+    } else {
         show_clipboard_error("could_not_paste_field_text");
     }
 }
 
+void Window::copy_diagnostics(std::string report) {
+    diagnostic_copy_result_.reset();
+    if (clipboard_.start(std::move(report))) copying_diagnostics_ = true;
+    else diagnostic_copy_result_ = false;
+}
+
 void Window::poll_clipboard() {
-    using namespace std::chrono_literals;
-    if (clipboard_copy_.valid() && clipboard_copy_.wait_for(0s) == std::future_status::ready) {
-        bool copied = false;
-        try { copied = clipboard_copy_.get(); }
-        catch (const std::exception&) {}
-        clipboard_copy_ = {};
-        if (!copied) show_clipboard_error("could_not_copy_to_the_system_clipboard");
-    }
-    if (!clipboard_read_.valid() || clipboard_read_.wait_for(0s) != std::future_status::ready) return;
     std::optional<std::string> text;
-    try { text = clipboard_read_.get(); }
-    catch (const std::exception&) {}
+    if (!clipboard_.poll(text)) return;
+
+    if (!std::exchange(clipboard_pasting_, false)) {
+        if (std::exchange(copying_diagnostics_, false)) diagnostic_copy_result_ = text.has_value();
+        else if (!text) show_clipboard_error("could_not_copy_to_the_system_clipboard");
+        const auto field = std::exchange(paste_field_, 0);
+        if (!field || field != ImGui::GetActiveID()) return;
+        if (text) start_paste();
+        else show_clipboard_error("could_not_paste_field_text");
+        return;
+    }
+
     if (!paste_field_ || paste_field_ != ImGui::GetActiveID()) {
         paste_field_ = 0;
     } else if (text) {
@@ -384,6 +385,7 @@ void Window::draw_clipboard_notice() {
 }
 
 Window::~Window() {
+    clipboard_.stop();
     if (keyboard_focused_) XPLMTakeKeyboardFocus(nullptr);
     if (window_) XPLMDestroyWindow(window_);
     if (texture_) XPLMDestroyTexture(texture_);

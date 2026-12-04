@@ -82,7 +82,7 @@ foreach ($profile in $profiles) {
 $englishWav = Join-Path $plugin 'test-en.wav'
 $fallbackProfile = $defaultByModel['parakeet-tdt_ctc-110m']
 Write-Host 'Checking model discovery and CPU fallback'
-& $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --verify-files --profile $fallbackProfile --compute vulkan/ci-unavailable --beam 3
+& $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --expect-reference --verify-files --profile $fallbackProfile --compute vulkan/ci-unavailable --beam 3
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 foreach ($profile in $profiles) {
     if ($profile -eq $fallbackProfile) { continue } # Already exercised above.
@@ -93,7 +93,7 @@ foreach ($profile in $profiles) {
     } elseif ($profile -like 'gigaam-v4-e2e-rnnt/*') {
         $options = @('--beam', '3', '--expect-ranked')
     }
-    & $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --profile $profile @options
+    & $verifier --engine $engine --catalog $catalog --models $models --wav $englishWav --expect-reference --profile $profile @options
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 $parakeet = $defaultByModel['parakeet-tdt-0.6b-v3']

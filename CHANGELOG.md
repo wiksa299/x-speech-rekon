@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Recover when an unload cannot enter the engine queue, and cancel clipboard work when the plugin closes.
+- Show GigaAM's GPU weight estimate when driver memory readings are unavailable, and round model sizes to whole MB.
+- Install verified downloads with an atomic no-replace rename where supported and check the English reference transcript when packaging Windows and macOS.
 - Add Parakeet 110M and GigaAM v4 in Q4_K_M, Q6_K and Q8_0, with adjustable lexical bias and up to four ranked hypotheses.
 - Offer the normal-mode CrispASR Q4_K for Fluid Speech Pro.
 - Offer a CPU memory setting for Parakeet and Nemotron that keeps compatible weights in F16 and reloads the model automatically according to its load policy.

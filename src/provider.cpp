@@ -82,7 +82,7 @@ Provider::~Provider() {
 bool Provider::send_engine_command(const Json& command) {
     const auto& type = command.at("type");
     if (type == "end" || type == "cancel") monitor_.stop(command.value("session", uint64_t(0)));
-    if (type != "begin" || !command.value("sidetone", false)) {
+    if (type != "begin" || !command.value("stream_monitor", false)) {
         const bool sent = engine_.send(command);
         if (sent && type == "begin" && command.contains("wav") && command.at("wav") == "") last_monitoring_ = {};
         return sent;
@@ -92,7 +92,6 @@ bool Provider::send_engine_command(const Json& command) {
     const auto session = command.at("session").get<uint64_t>();
     const auto low_latency = command.value("low_latency_monitoring", false);
     const auto* route = monitor_.arm(session, broker_.settings().monitor_radio, low_latency);
-    capture["sidetone"] = false;
     capture["stream_monitor"] = route != nullptr;
     if (!engine_.send(capture)) {
         monitor_.stop(session);

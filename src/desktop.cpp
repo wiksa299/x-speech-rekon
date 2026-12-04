@@ -10,7 +10,10 @@
 #include <vector>
 
 #ifdef _WIN32
-#include <filesystem>
+#include "core.hpp"
+
+#include <istream>
+#include <ostream>
 #include <windows.h>
 #include <shobjidl.h>
 #else
@@ -79,7 +82,7 @@ FileSelection browse_path(bool folder, const std::atomic<bool>& stopping) {
     return {std::filesystem::path(text.get()).u8string()};
 }
 
-bool copy_clipboard_text(const std::string& text) {
+static bool copy_clipboard_text(const std::string& text) {
     const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.c_str(), -1, nullptr, 0);
     if (!length) return false;
     const auto handle = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(length) * sizeof(wchar_t));
@@ -103,7 +106,7 @@ bool copy_clipboard_text(const std::string& text) {
     return copied;
 }
 
-std::optional<std::string> paste_clipboard_text() {
+static std::optional<std::string> paste_clipboard_text() {
     if (!OpenClipboard(nullptr)) return std::nullopt;
     struct CloseOnExit { ~CloseOnExit() { CloseClipboard(); } } close;
     const auto handle = GetClipboardData(CF_UNICODETEXT);
@@ -123,6 +126,72 @@ std::optional<std::string> paste_clipboard_text() {
         return std::nullopt;
     return result;
 }
+
+namespace {
+
+bool clipboard_chunks(std::string_view text, const std::function<bool(const Json&)>& send) {
+    if (text.size() > max_paste_bytes || !valid_utf8(text)) return false;
+    while (!text.empty()) {
+        size_t count = std::min<size_t>(text.size(), 4096);
+        while (count < text.size() && (static_cast<unsigned char>(text[count]) & 0xc0) == 0x80) --count;
+        if (!send({{"type", "clipboard_text"}, {"text", text.substr(0, count)}})) return false;
+        text.remove_prefix(count);
+    }
+    return true;
+}
+
+bool append_clipboard_chunk(std::string& text, const Json& message) {
+    const auto& chunk = message.at("text").get_ref<const std::string&>();
+    if (chunk.size() > max_paste_bytes - text.size()) return false;
+    text += chunk;
+    return true;
+}
+
+std::optional<std::string> clipboard_exchange(const std::filesystem::path& helper, const std::atomic<bool>& stopping,
+                                              const std::optional<std::string>& copy_text) {
+    if (stopping) return {};
+    Process process(helper, Process::Mode::clipboard);
+    if (!process.start()) return {};
+    if (copy_text && !clipboard_chunks(*copy_text, [&](const Json& frame) { return process.send(frame); })) return {};
+    if (!process.send({{"type", copy_text ? "clipboard_copy" : "clipboard_paste"}})) return {};
+
+    const auto deadline = Clock::now() + 2s;
+    std::string text;
+    while (!stopping && Clock::now() < deadline) {
+        auto inbox = process.drain();
+        for (const auto& frame : inbox.frames) {
+            const auto& message = frame.message;
+            if (message.at("type") == "clipboard_done")
+                return message.at("ok") == true ? std::optional<std::string>(std::move(text)) : std::nullopt;
+            if (copy_text || message.at("type") != "clipboard_text" || !append_clipboard_chunk(text, message)) return {};
+        }
+        if (inbox.failed) break;
+        std::this_thread::sleep_for(5ms);
+    }
+    return {};
+}
+
+} // namespace
+
+int run_clipboard_helper(std::istream& input, std::ostream& output) {
+    const auto send = [&](const Json& frame) -> bool { return bool(output << wire_frame(frame)); };
+    std::string text;
+    Json request;
+    while (read_frame(input, request)) {
+        const auto& type = request.at("type");
+        if (type == "clipboard_text" && append_clipboard_chunk(text, request)) continue;
+        if (type == "clipboard_copy") {
+            return send({{"type", "clipboard_done"}, {"ok", copy_clipboard_text(text)}}) ? 0 : 1;
+        }
+        if (type == "clipboard_paste" && text.empty()) {
+            const auto pasted = paste_clipboard_text();
+            const bool ok = pasted && clipboard_chunks(*pasted, send);
+            return send({{"type", "clipboard_done"}, {"ok", ok}}) ? 0 : 1;
+        }
+        return 1;
+    }
+    return 1;
+}
 #else
 
 namespace {
@@ -130,8 +199,9 @@ constexpr int command_unavailable = -1;
 constexpr int command_failed = -2;
 
 int run_tool(std::vector<const char*> args, FILE* input, FILE* output,
-             const std::atomic<bool>* stopping, std::chrono::milliseconds timeout = {},
-             std::size_t max_output = 0) {
+             const std::atomic<bool>& stopping, std::chrono::milliseconds timeout = {},
+             std::size_t max_output = 0, bool own_group = false) {
+    if (stopping) return command_failed;
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions) != 0) return command_failed;
     const auto redirect = [&](FILE* file, int descriptor, int flags) {
@@ -152,7 +222,18 @@ int run_tool(std::vector<const char*> args, FILE* input, FILE* output,
 #else
         auto* environment = environ;
 #endif
-        launched = posix_spawnp(&child, argv.front(), &actions, nullptr, argv.data(), environment);
+        if (own_group) {
+            posix_spawnattr_t group;
+            launched = posix_spawnattr_init(&group);
+            if (!launched) {
+                launched = posix_spawnattr_setpgroup(&group, 0);
+                if (!launched) launched = posix_spawnattr_setflags(&group, POSIX_SPAWN_SETPGROUP);
+                if (!launched) launched = posix_spawnp(&child, argv.front(), &actions, &group, argv.data(), environment);
+                posix_spawnattr_destroy(&group);
+            }
+        } else {
+            launched = posix_spawnp(&child, argv.front(), &actions, nullptr, argv.data(), environment);
+        }
     }
     posix_spawn_file_actions_destroy(&actions);
     if (launched) return launched == ENOENT ? command_unavailable : command_failed;
@@ -167,9 +248,9 @@ int run_tool(std::vector<const char*> args, FILE* input, FILE* output,
         struct stat info{};
         const bool oversized = output && max_output && fstat(fileno(output), &info) == 0 && info.st_size >= 0 &&
             static_cast<std::uintmax_t>(info.st_size) > max_output;
-        if (oversized || (stopping && *stopping) ||
+        if (oversized || stopping ||
             (timeout.count() && std::chrono::steady_clock::now() >= deadline)) {
-            kill(child, SIGKILL);
+            kill(own_group ? -child : child, SIGKILL);
             while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
             return command_failed;
         }
@@ -193,13 +274,13 @@ FileSelection browse_path(bool folder, const std::atomic<bool>& stopping) {
     const char* selection = folder ? "return POSIX path of (choose folder)" : "return POSIX path of (choose file)";
     const int result = run_tool({"/usr/bin/osascript", "-e", "try", "-e", selection,
         "-e", "on error number -128", "-e", "return \"\"", "-e", "end try"},
-        nullptr, output.get(), &stopping);
+        nullptr, output.get(), stopping);
 #else
     int result = run_tool({"zenity", "--file-selection", "--file-filter=WAV | *.wav *.WAV"},
-                          nullptr, output.get(), &stopping);
+                          nullptr, output.get(), stopping);
     if (result == command_unavailable) {
         result = run_tool({"kdialog", "--getopenfilename", ".", "*.wav *.WAV|WAV"},
-                          nullptr, output.get(), &stopping);
+                          nullptr, output.get(), stopping);
     }
     if (result == 1) return {};
 #endif
@@ -212,12 +293,13 @@ FileSelection browse_path(bool folder, const std::atomic<bool>& stopping) {
     return {std::move(path)};
 }
 
-bool copy_clipboard_text(const std::string& text) {
+static bool copy_clipboard_text(const std::string& text, const std::atomic<bool>& stopping) {
+    if (stopping) return false;
     TemporaryFile input(std::tmpfile());
     if (!input || std::fwrite(text.data(), 1, text.size(), input.get()) != text.size()) return false;
     const auto copy = [&](std::vector<const char*> command) {
         return std::fseek(input.get(), 0, SEEK_SET) == 0 &&
-               run_tool(std::move(command), input.get(), nullptr, nullptr, std::chrono::seconds(3)) == 0;
+               run_tool(std::move(command), input.get(), nullptr, stopping, std::chrono::seconds(3), 0, true) == 0;
     };
 #ifdef __APPLE__
     return copy({"/usr/bin/env", "LC_ALL=en_US.UTF-8", "/usr/bin/pbcopy"});
@@ -227,15 +309,15 @@ bool copy_clipboard_text(const std::string& text) {
 #endif
 }
 
-std::optional<std::string> paste_clipboard_text() {
+static std::optional<std::string> paste_clipboard_text(const std::atomic<bool>& stopping) {
     using Clock = std::chrono::steady_clock;
     const auto deadline = Clock::now() + std::chrono::seconds(2);
     const auto paste = [&](std::vector<const char*> command) -> std::optional<std::string> {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
-        if (remaining.count() <= 0) return std::nullopt;
+        if (stopping || remaining.count() <= 0) return std::nullopt;
         TemporaryFile output(std::tmpfile());
         if (!output || fcntl(fileno(output.get()), F_SETFD, FD_CLOEXEC) < 0 ||
-            run_tool(std::move(command), nullptr, output.get(), nullptr, remaining, max_paste_bytes) != 0 ||
+            run_tool(std::move(command), nullptr, output.get(), stopping, remaining, max_paste_bytes, true) != 0 ||
             std::fseek(output.get(), 0, SEEK_SET) != 0)
             return std::nullopt;
         std::string text(max_paste_bytes + 1, '\0');
@@ -257,5 +339,35 @@ std::optional<std::string> paste_clipboard_text() {
 #endif
 }
 #endif
+
+bool ClipboardTask::start(std::optional<std::string> copy_text) {
+    if (busy() || stopping_) return false;
+    try {
+        result_ = std::async(std::launch::async,
+            [this, copy_text = std::move(copy_text)]() -> std::optional<std::string> {
+#ifdef _WIN32
+                return clipboard_exchange(helper_, stopping_, copy_text);
+#else
+                if (!copy_text) return paste_clipboard_text(stopping_);
+                return copy_clipboard_text(*copy_text, stopping_) ? std::optional<std::string>("") : std::nullopt;
+#endif
+            });
+        return true;
+    } catch (const std::system_error&) {
+        return false;
+    }
+}
+
+bool ClipboardTask::poll(std::optional<std::string>& result) {
+    if (!busy() || result_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    try { result = result_.get(); }
+    catch (const std::exception&) { result.reset(); }
+    return true;
+}
+
+void ClipboardTask::stop() {
+    stopping_ = true;
+    if (busy()) result_.wait();
+}
 
 } // namespace xsl

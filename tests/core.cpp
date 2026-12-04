@@ -163,8 +163,10 @@ static void test_download_cleanup(const fs::path& engine, const fs::path& folder
 static void test_engine_control_recovery() {
     std::vector<Json> sent;
     bool reject_audio = false;
+    bool reject_unload = false;
     Broker broker([&](const Json& command) {
         if (reject_audio && command.at("type") == "prepare_audio") return false;
+        if (reject_unload && command.at("type") == "unload") return false;
         sent.push_back(command);
         return true;
     }, [](const Delivery&) {});
@@ -195,7 +197,12 @@ static void test_engine_control_recovery() {
             "a temporary transport refusal retries only the latest settings");
 
     const auto idle = now + 1min;
+    reject_unload = true;
     broker.tick(idle);
+    require(!broker.service_ready() && !broker.restart_due(idle + 100ms),
+            "a rejected first unload reserves the transition without restarting immediately");
+    reject_unload = false;
+    broker.tick(idle + 100ms);
     require(sent.back().at("type") == "unload" && !broker.service_ready() &&
             broker.model_state() == XSL_MODEL_READY && broker.gpu_weight_bytes() == 512 &&
             broker.actual_compute() == "Vulkan", "unload preserves the last confirmed state while pending");
@@ -218,9 +225,14 @@ static void test_engine_control_recovery() {
             "an unload refused by the helper is obsolete after an unload policy change");
     broker.set_settings(settings, idle + 3s);
     const auto next_idle = idle + 63s;
+    reject_unload = true;
     broker.tick(next_idle);
     require(!broker.restart_due(next_idle + 4s) && broker.restart_due(next_idle + 5s),
-            "a stuck unload triggers engine recovery");
+            "even a permanently rejected unload triggers engine recovery");
+    const auto rejected_deadline = next_idle + 5s;
+    confirm(XSL_MODEL_UNLOADED, generation, rejected_deadline);
+    require(!broker.service_ready() && broker.model_state() == XSL_MODEL_READY,
+            "a late confirmation does not clear the expired unload");
     broker.engine_lost(next_idle + 5s);
     broker.engine_online(next_idle + 6s);
     require(sent.back().at("type") == "configure" && !broker.restart_due(next_idle + 6s),
@@ -516,7 +528,7 @@ int main(int argc, char** argv) {
                 requests.size() == sent_before_invalid_gain, "invalid gain does not start a session");
         const auto one = request(1, XSL_PTT_BEGIN);
         require(one.status == XSL_OK && one.session > 0, "begin one");
-        require(requests.back().at("sidetone") == true, "microphone monitoring forwarded to engine");
+        require(requests.back().at("stream_monitor") == true, "microphone monitoring forwarded to engine");
         require(requests.back().at("low_latency_monitoring") == false, "standard monitoring by default");
         require(requests.back().at("monitor_gain_percent") == XSL_DEFAULT_MONITOR_GAIN_PERCENT, "default monitoring level");
         require(requests.back().at("terms") == Json::array({"flight level"}), "snapshot");
@@ -552,7 +564,7 @@ int main(int argc, char** argv) {
         settings.monitor_gain_percent = 27;
         broker.set_settings(settings, now);
         const auto two = begin_with_gain(1, 40);
-        require(two.status == XSL_OK && requests.back().at("sidetone") == true &&
+        require(two.status == XSL_OK && requests.back().at("stream_monitor") == true &&
                 requests.back().at("monitor_gain_percent") == 40 && requests.back().at("low_latency_monitoring") == true,
                 "gain and low-latency mode apply to this capture");
         require(requests.back().at("terms") == Json::array({"ready"}), "new vocabulary");
@@ -586,7 +598,7 @@ int main(int argc, char** argv) {
         settings.vocabulary_weight = -1.0f;
         broker.set_settings(settings, now);
         const auto early = begin_with_gain(2, 0);
-        require(early.status == XSL_OK && requests.back().at("sidetone") == false &&
+        require(early.status == XSL_OK && requests.back().at("stream_monitor") == false &&
                 requests.back().at("low_latency_monitoring") == false,
                 "zero gain uses capture without monitoring");
         require(request(2, XSL_PTT_END, early.session).status == XSL_OK, "early end");

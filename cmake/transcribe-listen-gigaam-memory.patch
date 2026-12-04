@@ -1,0 +1,10 @@
+--- a/src/arch/gigaam/model.cpp
++++ b/src/arch/gigaam/model.cpp
+@@ -162,6 +162,7 @@
+         gguf_free(gguf_data);
+         return st;
+     }
++    m->listen_gpu_weight_bytes = m->weight_storage.gpu_bytes(m->primary_backend);
+     gguf_free(gguf_data);
+ 
+     // Build host mirror of the predictor + joint (RNN-T) or CTC head (CTC).

@@ -68,7 +68,7 @@ struct InferenceEvent {
 
 class Process {
 public:
-    enum class Mode { engine, preferences };
+    enum class Mode { engine, preferences, clipboard };
     using MonitorSink = std::function<void(uint64_t, uint32_t, std::string_view)>;
     explicit Process(fs::path executable, Mode mode = Mode::engine, MonitorSink monitor = {});
     ~Process();

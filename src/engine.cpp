@@ -35,8 +35,7 @@ namespace xsl {
 namespace {
 
 AudioInput audio_input(const Json& request) {
-    return {request.value("microphone", ""), request.value("sidetone", false),
-            request.value("low_latency_monitoring", false), request.value("native_capture", false)};
+    return {request.value("microphone", ""), request.value("native_capture", false)};
 }
 
 struct Begin {
@@ -623,7 +622,6 @@ private:
 
     void capture_audio(MicrophoneCapture& microphone, Control& control) {
         const auto& request = control.request;
-        const float gain = request.input.monitoring ? request.gain / 100.0f : 0.0f;
         std::function<void(uint32_t, const float*, size_t)> monitor;
         if (request.stream_monitor && request.gain && !request.microphone_test) {
             monitor = [&](uint32_t rate, const float* samples, size_t count) {
@@ -635,18 +633,13 @@ private:
                 std::cout << wire_frame(event) << std::flush;
             };
         }
-        microphone.record(control.recording, request.input, request.injection, gain, control.released, control.cancelled,
-            [&](float level, bool started, size_t count, const std::string& name, const CaptureMonitoring& monitoring) {
+        microphone.record(control.recording, request.input, request.injection, control.released, control.cancelled,
+            [&](float level, bool started, size_t count, const std::string& name) {
                 Json event = {{"type", started ? "capture" : "level"}, {"session", control.request.session}, {"level", level}};
                 if (started) event["first_audio_ns"] = control.recording.first_audio_ns.load();
                 if (control.recording.microphone_test) {
                     event["capture_ms"] = count * 1000 / sample_rate;
                     if (started) event["microphone"] = name;
-                }
-                if (started && monitoring.mode) {
-                    event["monitoring"] = {{"mode", monitoring.mode}, {"fallback", monitoring.fallback},
-                        {"stream_rate", monitoring.stream_rate}, {"output_rate", monitoring.output_rate},
-                        {"output_period_frames", monitoring.output_period_frames}};
                 }
                 publish(event);
             }, monitor);
@@ -842,6 +835,10 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--write-preferences")
             return xsl::run_preferences_writer(std::cin, std::cout);
+#ifdef _WIN32
+        if (argc == 2 && std::string_view(argv[1]) == "--clipboard")
+            return xsl::run_clipboard_helper(std::cin, std::cout);
+#endif
         transcribe_backend_init_params backends{};
         transcribe_backend_init_params_init(&backends);
         backends.allowed_backends = TRANSCRIBE_BACKEND_MASK_CPU | TRANSCRIBE_BACKEND_MASK_VULKAN |

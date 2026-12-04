@@ -13,7 +13,6 @@
 #include <condition_variable>
 #include <ctime>
 #include <deque>
-#include <future>
 #include <initializer_list>
 #include <mutex>
 #include <thread>
@@ -196,8 +195,6 @@ private:
     std::map<int, std::pair<std::string, std::string>> subscribers_;
     std::deque<Activity> history_;
     std::deque<Incident> incidents_;
-    std::future<bool> clipboard_copy_;
-    std::optional<bool> clipboard_result_;
     int xplane_version_ = 0, sdk_version_ = 0;
     EngineMode engine_mode_ = EngineMode::enabled;
     int available_cpu_threads_ = 1;

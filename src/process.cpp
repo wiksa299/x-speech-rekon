@@ -137,6 +137,7 @@ bool Process::Impl::spawn() {
                     auto executable = path.wstring();
                     auto command = L"\"" + executable + L"\"";
                     if (mode == Mode::preferences) command += L" --write-preferences";
+                    if (mode == Mode::clipboard) command += L" --clipboard";
                     if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation,
                                                        &limits, sizeof(limits)) &&
                         CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
@@ -163,7 +164,7 @@ void Process::Impl::terminate(std::chrono::milliseconds grace) {
     if (child) {
         if (WaitForSingleObject(child, static_cast<DWORD>(grace.count())) != WAIT_OBJECT_0) {
             if (!job || !TerminateJobObject(job, 1)) TerminateProcess(child, 1);
-            WaitForSingleObject(child, mode == Mode::preferences ? 50 : 500);
+            WaitForSingleObject(child, mode == Mode::engine ? 500 : 50);
         }
         close_pipe(child);
     }
@@ -192,7 +193,9 @@ bool Process::Impl::spawn() {
             const bool attr_ready = posix_spawnattr_init(&attributes) == 0;
             auto executable = path.string();
             char preferences_arg[] = "--write-preferences";
-            char* args[] = {executable.data(), mode == Mode::preferences ? preferences_arg : nullptr, nullptr};
+            char clipboard_arg[] = "--clipboard";
+            char* args[] = {executable.data(), mode == Mode::engine ? nullptr :
+                mode == Mode::preferences ? preferences_arg : clipboard_arg, nullptr};
             if (attr_ready && posix_spawnattr_setpgroup(&attributes, 0) == 0 &&
                 posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) == 0 &&
                 (mode == Mode::engine || (pipe_cloexec(wake) && fcntl(input[1], F_SETFL, O_NONBLOCK) == 0)) &&
@@ -237,9 +240,9 @@ void Process::Impl::terminate(std::chrono::milliseconds grace) {
         if (kill(-child, SIGKILL) != 0) kill(child, SIGKILL);
         const auto reap_deadline = Clock::now() + 50ms;
         for (;;) {
-            const auto result = waitpid(child, nullptr, mode == Mode::preferences ? WNOHANG : 0);
+            const auto result = waitpid(child, nullptr, mode == Mode::engine ? 0 : WNOHANG);
             if (result > 0 || (result < 0 && errno == ECHILD)) break;
-            if (mode == Mode::preferences && Clock::now() >= reap_deadline) return;
+            if (mode != Mode::engine && Clock::now() >= reap_deadline) return;
             if (result < 0 && errno != EINTR) break;
             if (result == 0) std::this_thread::sleep_for(1ms);
         }
@@ -294,7 +297,7 @@ void Process::Impl::read_messages() {
         DWORD count = 0;
         if (!ReadFile(from_engine, buffer, sizeof(buffer), &count, nullptr) || !count) break;
 #else
-        if (mode == Mode::preferences && !wait_for_pipe(from_engine, POLLIN)) break;
+        if (mode != Mode::engine && !wait_for_pipe(from_engine, POLLIN)) break;
         const auto count = read(from_engine, buffer, sizeof(buffer));
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) break;
@@ -351,10 +354,10 @@ void Process::Impl::write_messages() {
             if (!WriteFile(to_engine, next.data() + offset, DWORD(next.size() - offset), &count, nullptr) ||
                 !count) { fail(); break; }
 #else
-            if (mode == Mode::preferences && !wait_for_pipe(to_engine, POLLOUT)) break;
+            if (mode != Mode::engine && !wait_for_pipe(to_engine, POLLOUT)) break;
             const auto count = write(to_engine, next.data() + offset, next.size() - offset);
             if (count < 0 && errno == EINTR) continue;
-            if (count < 0 && errno == EAGAIN && mode == Mode::preferences) continue;
+            if (count < 0 && errno == EAGAIN && mode != Mode::engine) continue;
             if (count <= 0) { fail(); break; }
 #endif
             offset += size_t(count);
@@ -449,7 +452,7 @@ void Process::stop() {
     state.terminate(graceful ? 125ms : 0ms);
 #endif
     state.fail();
-    if (state.mode == Mode::preferences) {
+    if (state.mode != Mode::engine) {
 #ifdef _WIN32
         // A child stuck in filesystem I/O may still hold its pipe ends during process termination.
         const auto interrupt = [](std::thread& thread) {

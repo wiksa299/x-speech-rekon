@@ -7,10 +7,12 @@ function(xsl_prepare_transcribe upstream source_dir)
     set(gigaam "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-gigaam.patch")
     set(gigaam_beam "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-gigaam-beam.patch")
     set(gigaam_vulkan "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-gigaam-vulkan.patch")
+    set(gigaam_memory "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-gigaam-memory.patch")
     set(cpu_memory "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-cpu-memory.patch")
     # Apply the relevant runtime changes from upstream PR #271.
     set(mel_threads "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/transcribe-listen-mel-threads.patch")
-    set(patches "${listen}" "${audit}" "${gigaam}" "${gigaam_beam}" "${gigaam_vulkan}" "${cpu_memory}" "${mel_threads}")
+    set(patches "${listen}" "${audit}" "${gigaam}" "${gigaam_beam}" "${gigaam_vulkan}" "${gigaam_memory}"
+                "${cpu_memory}" "${mel_threads}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${patches})
 
     # Stage from the original source on every configure. Publish only changed files so
@@ -22,7 +24,8 @@ function(xsl_prepare_transcribe upstream source_dir)
     set(command "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${parent}" "${GIT_EXECUTABLE}" apply)
     if(EXISTS "${stage}/include/transcribe/listen.h")
         # Also accept overrides with these exact patches already applied.
-        foreach(patch IN ITEMS "${mel_threads}" "${cpu_memory}" "${gigaam_vulkan}" "${gigaam_beam}" "${gigaam}" "${audit}")
+        foreach(patch IN ITEMS "${mel_threads}" "${cpu_memory}" "${gigaam_memory}" "${gigaam_vulkan}"
+                               "${gigaam_beam}" "${gigaam}" "${audit}")
             execute_process(COMMAND ${command} --check --reverse "${patch}" WORKING_DIRECTORY "${stage}"
                 RESULT_VARIABLE applied OUTPUT_QUIET ERROR_QUIET)
             if(applied EQUAL 0)

@@ -214,7 +214,7 @@ uint32_t Broker::begin(int client, std::string wav, Clock::time_point now, uint6
     Json request = {
         {"type", "begin"}, {"session", id}, {"generation", generation_},
         {"wav", std::move(wav)}, {"microphone", settings_.microphone},
-        {"sidetone", monitoring}, {"low_latency_monitoring", monitoring && settings_.low_latency_monitoring},
+        {"stream_monitor", monitoring}, {"low_latency_monitoring", monitoring && settings_.low_latency_monitoring},
         {"native_capture", !sample && settings_.sidetone},
         {"monitor_gain_percent", monitor_gain_percent},
         {"diagnostic_timings", client == local_client},
@@ -298,9 +298,9 @@ void Broker::abort_session(uint32_t status, uint32_t stage, Clock::time_point no
 }
 
 void Broker::unload(Clock::time_point now) {
+    if (!unload_deadline_) unload_deadline_ = now + 5s;
     if (send_({{"type", "unload"}, {"generation", generation_}})) {
         unload_retry_.reset();
-        if (!unload_deadline_) unload_deadline_ = now + 5s;
     } else {
         unload_retry_ = now + 100ms;
     }
@@ -358,9 +358,11 @@ void Broker::accept(InferenceEvent event, const Json& payload, Clock::time_point
             configure_retry_ = now + 100ms;
         }
     } else if (event.kind == Kind::unload_rejected) {
-        if (unload_deadline_) {
-            if (settings_.unload == UnloadPolicy::on_deactivate) unload_deadline_.reset();
-            else unload_retry_ = now + 100ms;
+        if (unload_deadline_ && now < *unload_deadline_) {
+            if (settings_.unload == UnloadPolicy::on_deactivate) {
+                unload_retry_.reset();
+                unload_deadline_.reset();
+            } else unload_retry_ = now + 100ms;
         }
     } else if (event.kind == Kind::state) {
         if (configuration_ != Configuration::confirmed && now >= configure_deadline_) return;

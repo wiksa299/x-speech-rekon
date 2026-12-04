@@ -40,7 +40,7 @@ for profile in nemotron-3.5-asr-streaming-0.6b/Q6_K parakeet-tdt_ctc-110m/Q6_K g
         set -- --beam 3 --expect-ranked
     fi
     "$verifier" --engine "$engine" --catalog "$plugin/catalog.json" --models "$temporary/models" \
-        --profile "$profile" --fetch --wav "$plugin/test-en.wav" --compute cpu "$@"
+        --profile "$profile" --fetch --wav "$plugin/test-en.wav" --expect-reference --compute cpu "$@"
 done
 
 mkdir -p dist

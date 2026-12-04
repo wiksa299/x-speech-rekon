@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstdio>
 #include <fstream>
 #include <system_error>
 
@@ -19,7 +21,11 @@
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
 #else
+#include <fcntl.h>
+#include <linux/fs.h>
 #include <openssl/evp.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #endif
 
@@ -466,6 +472,29 @@ bool matches_digest(const fs::path& path, const std::string& expected, const std
     return expected.size() == 64 && file_digest(path, stop) == expected;
 }
 
+static bool publish_download(const fs::path& temporary, const fs::path& destination) {
+#ifdef _WIN32
+    return MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    // Both paths are in the same directory. Rename atomically without replacing
+    // a file that arrived while the download was in progress.
+#if defined(__APPLE__)
+    if (renamex_np(temporary.c_str(), destination.c_str(), RENAME_EXCL) == 0) return true;
+#elif defined(SYS_renameat2)
+    if (syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD, destination.c_str(),
+                RENAME_NOREPLACE) == 0) return true;
+#endif
+#if defined(__APPLE__) || defined(SYS_renameat2)
+    if (errno != ENOSYS && errno != EINVAL && errno != ENOTSUP && errno != EOPNOTSUPP) return false;
+#endif
+    std::error_code error;
+    fs::create_hard_link(temporary, destination, error);
+    if (error) return false;
+    fs::remove(temporary, error);
+    return true;
+#endif
+}
+
 static std::string download_part(const fs::path& folder, const Json& entry,
                                  const std::atomic<bool>& stop, const std::function<void(uint64_t)>& progress) {
     std::error_code ec;
@@ -499,16 +528,9 @@ static std::string download_part(const fs::path& folder, const Json& entry,
             status = "integrity";
             continue;
         }
-#ifdef _WIN32
-        if (MoveFileExW(temp.c_str(), final.c_str(), MOVEFILE_WRITE_THROUGH)) return "ok";
-#else
-        fs::create_hard_link(temp, final, ec);
-        if (!ec) {
-            fs::remove(temp, ec);
-            return "ok";
-        }
-#endif
+        if (publish_download(temp, final)) return "ok";
         status = "destination";
+        break;
     }
     fs::remove(temp, ec);
     return stop ? "cancelled" : status;

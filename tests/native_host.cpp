@@ -14,11 +14,13 @@
 #include <imgui_internal.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -952,10 +954,15 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto copy_tool = root / "bin/wl-copy";
-        std::ofstream(copy_tool) << "#!/bin/sh\n[ -e \"$XSL_TEST_CLIPBOARD.fail\" ] && exit 1\ncat > \"$XSL_TEST_CLIPBOARD\"\n";
+        const char* block_tool = "if [ -e \"$XSL_TEST_CLIPBOARD.block\" ]; then\n"
+            "  echo $$ > \"$XSL_TEST_CLIPBOARD.pid\"\n"
+            "  exec sleep 15\n"
+            "fi\n";
+        std::ofstream(copy_tool) << "#!/bin/sh\n" << block_tool
+            << "[ -e \"$XSL_TEST_CLIPBOARD.fail\" ] && exit 1\ncat > \"$XSL_TEST_CLIPBOARD\"\n";
         fs::permissions(copy_tool, fs::perms::owner_exec, fs::perm_options::add);
         const auto paste_tool = root / "bin/wl-paste";
-        std::ofstream(paste_tool) << "#!/bin/sh\nsleep 0.05\ncat \"$XSL_TEST_CLIPBOARD\"\n";
+        std::ofstream(paste_tool) << "#!/bin/sh\n" << block_tool << "sleep 0.05\ncat \"$XSL_TEST_CLIPBOARD\"\n";
         fs::permissions(paste_tool, fs::perms::owner_exec, fs::perm_options::add);
         const auto clipboard = root / "clipboard.txt";
         const char* inherited_path = std::getenv("PATH");
@@ -964,6 +971,28 @@ int main(int argc, char** argv) {
                 setenv("WAYLAND_DISPLAY", "xsl-test", 1) == 0 &&
                 setenv("XSL_TEST_CLIPBOARD", clipboard.c_str(), 1) == 0 &&
                 unsetenv("DISPLAY") == 0, "isolated clipboard fixture");
+        const auto block = clipboard.string() + ".block";
+        const auto marker = clipboard.string() + ".pid";
+        std::ofstream(block) << "block";
+        for (const auto& text : {std::optional<std::string>("diagnostics"), std::optional<std::string>{}}) {
+            pid_t tool = 0;
+            Clock::time_point cancelled;
+            {
+                ClipboardTask task(fs::path{});
+                require(task.start(text), "start a blocked clipboard operation");
+                const auto deadline = Clock::now() + 1s;
+                do {
+                    if (std::ifstream(marker) >> tool) break;
+                    std::this_thread::sleep_for(5ms);
+                } while (Clock::now() < deadline);
+                require(tool > 0, "the clipboard tool reached its blocking operation");
+                cancelled = Clock::now();
+            }
+            require(Clock::now() - cancelled < 250ms && kill(tool, 0) < 0 && errno == ESRCH,
+                    "closing the clipboard worker promptly stops and reaps a blocked tool");
+            require(fs::remove(marker), "remove the clipboard operation marker");
+        }
+        require(fs::remove(block), "restore normal clipboard fixture");
 
         load(1, argv[1], root / "64/lin.xpl");
         load(2, argv[2], root / "diagnostic/64/lin.xpl");

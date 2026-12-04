@@ -384,9 +384,8 @@ void Provider::start_test(TestSource source, std::string wav) {
     test_text_.clear();
     test_source_ = source;
     test_stage_ = XSL_STAGE_NONE;
-    test_latency_ms_.reset();
     wav_picker_failed_ = false;
-    test_level_ = 0;
+    test_level_dbfs_ = -60.f;
     test_status_ = broker_.begin_local(std::move(wav), now, test_session_);
     add_activity(local_client, test_session_, test_status_, "", source,
                  broker_.model_state() == XSL_MODEL_READY, now);

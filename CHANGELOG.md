@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Show recognition test status beside the card title and use the same live dBFS gauge as Microphone Check. Show the timings for the same completed request in Diagnostics. Use a neutral separator below the tabs and insets at both ends of the vertical scrollbar.
 - Remove live microphone monitoring. The guided microphone check can still replay the completed recording.
 - Let users click anywhere on an Activity card to toggle details, clarify the subscriber list, and show the ABI version in Diagnostics.
 - Simplify the guided microphone check by keeping playback errors visible and removing redundant messages about the recorded take.

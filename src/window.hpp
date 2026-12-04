@@ -29,8 +29,10 @@ ImVec4 text_color(TextTone tone);
 void wrapped_text(TextTone tone, const char* text);
 
 void push_settings_style();
-bool begin_scroll_page(const char* id);
 void pop_settings_style();
+bool begin_settings_tabs(const char* id);
+bool begin_settings_tab(const char* label);
+bool begin_scroll_page(const char* id);
 
 class Window {
 public:
@@ -54,6 +56,7 @@ public:
     void set_padding(ImVec2 padding);
     void set_scroll_enabled(bool enabled) { scroll_enabled_ = enabled; }
     void section_heading(const char* text, bool field_label = false) const;
+    void section_status_heading(const char* heading, const char* status, ImVec4 color) const;
     void transcript(const char* text) const;
     void include_glyphs(std::string_view text);
     void edit_text(const char* label, const char* hint, std::string& value);

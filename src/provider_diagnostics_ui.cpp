@@ -53,29 +53,41 @@ std::vector<Provider::DisplayField> Provider::engine_memory_fields() const {
 }
 
 std::vector<Provider::DisplayField> Provider::last_test_timing_fields() const {
-    if (!last_test_timings_.is_object()) return {};
+    if (!last_test_) return {};
+    const auto& test = *last_test_;
     const auto duration = [&](const char* key) -> std::string {
-        const auto it = last_test_timings_.find(key);
-        if (it == last_test_timings_.end() || !it->is_number() || it->get<double>() <= 0) return "—";
+        const auto it = test.inference.find(key);
+        if (it == test.inference.end() || !it->is_number() || it->get<double>() <= 0) return "—";
         char buffer[48];
         std::snprintf(buffer, sizeof(buffer), "%.1f ms", it->get<double>());
         return buffer;
     };
-    return {
-        {tr("timing_load"), last_test_timings_.value("already_loaded", false) ?
+    const auto elapsed = [](std::optional<uint32_t> value) {
+        return value ? std::to_string(*value) + " ms" : std::string("—");
+    };
+    std::vector<DisplayField> fields;
+    const bool microphone = test.source == TestSource::microphone;
+    if (microphone) {
+        fields.push_back({tr("capture_first_block"), elapsed(test.first_audio_ms)});
+        fields.push_back({tr("capture_confirmation"), elapsed(test.confirmation_ms)});
+    }
+    fields.insert(fields.end(), {
+        {tr(microphone ? "release_to_result" : "activity_result_from_test_start"), elapsed(test.result_ms)},
+        {tr("timing_load"), test.inference.value("already_loaded", false) ?
             tr("model_already_loaded") : duration("load_ms")},
         {tr("timing_audio"), duration("audio_ms")},
         {tr("timing_encode"), duration("encode_ms")},
         {tr("timing_decode"), duration("decode_ms")}
-    };
+    });
+    return fields;
 }
 
 std::string Provider::last_test_timing_summary() const {
-    if (!last_test_timings_.is_object()) return tr("no_result_yet");
-    const auto model = last_test_timings_.value("id", "");
-    auto summary = std::string(test_source_label(last_timed_test_source_)) + " · " + model_label(model) + " · " +
-        last_test_timings_.value("quant", "") + " · " + last_test_timings_.value("compute", "");
-    if (last_test_timings_.value("cpu_fallback", false)) summary += tr("cpu_fallback_suffix");
+    if (!last_test_) return tr("no_result_yet");
+    const auto& test = *last_test_;
+    auto summary = std::string(test_source_label(test.source)) + " · " + model_label(test.model) + " · " +
+        test.quantization + " · " + test.inference.value("compute", "");
+    if (test.inference.value("cpu_fallback", false)) summary += tr("cpu_fallback_suffix");
     return summary;
 }
 
@@ -123,13 +135,6 @@ std::vector<Provider::DisplayField> Provider::diagnostic_fields() const {
         storage.pending() ? TextTone::muted : storage.failed() ? TextTone::warning : TextTone::normal});
     if (broker_.preload_deferred())
         fields.push_back({tr("engine_recovery"), tr("preload_deferred_after_timeout"), TextTone::warning});
-    if (last_capture_) {
-        const auto milliseconds = [](uint32_t value) { return std::to_string(value) + " ms"; };
-        if (const auto first = last_capture_->first_audio_ms())
-            fields.push_back({tr("capture_first_block"), milliseconds(*first)});
-        if (const auto confirmation = last_capture_->confirmation_ms())
-            fields.push_back({tr("capture_confirmation"), milliseconds(*confirmation)});
-    }
     return fields;
 }
 

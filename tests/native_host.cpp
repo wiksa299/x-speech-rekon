@@ -67,11 +67,12 @@ uint64_t captured_session = 0, delivered_session = 0;
 int current = 0, drawn = 0;
 int vertices = 0, mouse_x = 0, mouse_y = 0;
 std::vector<std::pair<float, float>>* activity_card_bounds = nullptr;
-struct CopyFeedbackProbe {
+struct DrawColorProbe {
     ImU32 color;
     bool matched = false;
+    float top = 84.f, bottom = 111.f;
 };
-CopyFeedbackProbe* copy_feedback_probe = nullptr;
+DrawColorProbe* draw_color_probe = nullptr;
 XPLMWindowID keyboard_window = nullptr;
 int settings_min_width = 0;
 std::string prefs;
@@ -310,13 +311,13 @@ void XPLMTransformScale(float, float) {}
 void XPLMDrawCalls(const XPLMMesh_t* mesh, int count, const XPLMDrawCall_t* commands) {
     require(mesh && mesh->vertex_count > 0 && mesh->index_count > 0, "draw mesh");
     vertices += mesh->vertex_count;
-    if (copy_feedback_probe && !copy_feedback_probe->matched) {
+    if (draw_color_probe && !draw_color_probe->matched) {
         for (int i = 0; i < mesh->vertex_count; ++i) {
             ImDrawVert vertex;
             std::memcpy(&vertex, mesh->vertices + 5 * i, sizeof(vertex));
-            // The feedback row sits below Copy diagnostics and above the first card.
-            if (vertex.pos.y > 84.f && vertex.pos.y < 111.f && vertex.col == copy_feedback_probe->color) {
-                copy_feedback_probe->matched = true;
+            if (vertex.pos.y > draw_color_probe->top && vertex.pos.y < draw_color_probe->bottom &&
+                vertex.col == draw_color_probe->color) {
+                draw_color_probe->matched = true;
                 break;
             }
         }
@@ -342,11 +343,47 @@ void XPLMDrawCalls(const XPLMMesh_t* mesh, int count, const XPLMDrawCall_t* comm
     }
 }
 
+static fs::path install_clipboard_fixture(const fs::path& root) {
+    const auto copy_tool = root / "bin/wl-copy";
+    const char* block_tool = "if [ -e \"$XSL_TEST_CLIPBOARD.block\" ]; then\n"
+        "  echo $$ > \"$XSL_TEST_CLIPBOARD.pid\"\n"
+        "  exec sleep 15\n"
+        "fi\n";
+    std::ofstream(copy_tool) << "#!/bin/sh\n" << block_tool
+        << "[ -e \"$XSL_TEST_CLIPBOARD.fail\" ] && exit 1\ncat > \"$XSL_TEST_CLIPBOARD\"\n";
+    fs::permissions(copy_tool, fs::perms::owner_exec, fs::perm_options::add);
+    const auto paste_tool = root / "bin/wl-paste";
+    std::ofstream(paste_tool) << "#!/bin/sh\n" << block_tool << "sleep 0.05\ncat \"$XSL_TEST_CLIPBOARD\"\n";
+    fs::permissions(paste_tool, fs::perms::owner_exec, fs::perm_options::add);
+    const auto clipboard = root / "clipboard.txt";
+    const char* inherited_path = std::getenv("PATH");
+    const auto tool_path = (root / "bin").string() + ":" + (inherited_path ? inherited_path : "");
+    require(setenv("PATH", tool_path.c_str(), 1) == 0 &&
+            setenv("WAYLAND_DISPLAY", "xsl-test", 1) == 0 &&
+            setenv("XSL_TEST_CLIPBOARD", clipboard.c_str(), 1) == 0 &&
+            unsetenv("DISPLAY") == 0, "isolated clipboard fixture");
+    return clipboard;
+}
+
 static void check_scroll_page() {
     bool overflow = false, scrollbar = false, rounded_track = false, thumb_over_track = false;
+    bool neutral_separator = false, inset_ends = false;
     float width = 0.f, content_width = 0.f, scrollbar_width = 0.f, scroll_y = 0.f;
     Window window([&] {
         auto* draw = ImGui::GetWindowDrawList();
+        const auto bottom = ImGui::GetCurrentWindow()->InnerRect.Max.y;
+        push_settings_style();
+        const int separator_index = draw->IdxBuffer.Size;
+        require(begin_settings_tabs("settings-tabs"), "tab bar is visible");
+        const auto tab = ImGui::GetCurrentTabBar()->BarRect;
+        const auto border = ImGui::GetColorU32(ImGuiCol_Border);
+        neutral_separator = draw->IdxBuffer.Size - separator_index == 6;
+        for (int i = separator_index; i < draw->IdxBuffer.Size; ++i) {
+            const auto& vertex = draw->VtxBuffer[draw->IdxBuffer[i]];
+            neutral_separator &= vertex.col == border &&
+                (vertex.pos.y == tab.Max.y || vertex.pos.y == tab.Max.y - 1.f);
+        }
+        require(begin_settings_tab("Settings"), "settings tab is active");
         const int first_index = draw->IdxBuffer.Size;
         if (begin_scroll_page("test-scroll")) {
             const auto* page = ImGui::GetCurrentWindow();
@@ -357,8 +394,9 @@ static void check_scroll_page() {
             scrollbar = page->ScrollbarY;
             if (scrollbar) {
                 const auto track = ImGui::GetWindowScrollbarRect(ImGui::GetCurrentWindow(), ImGuiAxis_Y);
-                const auto background = ImGui::GetColorU32(ImGuiCol_ScrollbarBg);
+                constexpr ImU32 background = IM_COL32(33, 33, 36, 255);
                 const auto grab = ImGui::GetColorU32(ImGuiCol_ScrollbarGrab);
+                inset_ends = track.Min.y - tab.Max.y == 8.f && bottom - track.Max.y == 8.f;
                 bool left_edge = false, right_edge = false, square_corner = false;
                 thumb_over_track = false;
                 for (int i = first_index; i < draw->IdxBuffer.Size; ++i) {
@@ -377,6 +415,9 @@ static void check_scroll_page() {
             ImGui::Dummy({content_width, overflow ? 1000.f : 20.f});
         }
         ImGui::EndChild();
+        ImGui::EndTabItem();
+        ImGui::EndTabBar();
+        pop_settings_style();
     });
     window.show("Scrollbar test");
     auto& host = plugins[0].window;
@@ -387,10 +428,12 @@ static void check_scroll_page() {
     for (const int window_width : {720, 480}) {
         host.right = host.left + window_width;
         render();
+        require(neutral_separator, "a one-unit grey line separates the tabs from the page");
         require(!scrollbar && width > 0.f && content_width == width, "short page does not reserve a scrollbar gutter");
         overflow = true;
         render();
         require(scrollbar && content_width == width - scrollbar_width - 8.f, "scrolling page has an eight-unit gutter");
+        require(inset_ends, "track and native thumb are inset eight units at both ends");
         require(rounded_track && thumb_over_track, "four rounded track corners and native thumb above the track");
         mouse_x = host.left + 40;
         mouse_y = host.top - 100;
@@ -928,6 +971,72 @@ int main(int argc, char** argv) {
             click(255, 28); // Leave Microphone with the capture active.
             require(!read_dataref(XSL_DATAREF_PTT_BUSY), "switching tabs cancels the guided test");
             until([] { return read_dataref(XSL_DATAREF_SERVICE_READY); }, "guided test cancellation drained");
+
+            const auto clipboard = install_clipboard_fixture(root);
+            const auto copy_report = [&](const char* description) {
+                fs::remove(clipboard);
+                click(367, 28); // Diagnostic.
+                click(93, 68); // Copy diagnostics.
+                std::string report;
+                until([&] {
+                    std::ifstream input(clipboard);
+                    report.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+                    DrawColorProbe probe{IM_COL32(163, 171, 184, 255)};
+                    draw_color_probe = &probe;
+                    draw(1);
+                    draw_color_probe = nullptr;
+                    return !report.empty() && probe.matched;
+                }, description);
+                return report;
+            };
+            const std::string timing_heading = "\nTemps du dernier test\n";
+            const auto before_test = copy_report("copied diagnostics before any local test");
+            require(before_test.find(timing_heading) == std::string::npos &&
+                    before_test.find("Appui au premier bloc audio") == std::string::npos,
+                    "client PTT timings stay in Activity");
+
+            click(206, 28); // Test.
+            const auto test_has_color = [&](ImU32 color) {
+                DrawColorProbe probe{color, false, 40.f, 195.f};
+                draw_color_probe = &probe;
+                draw(1);
+                draw_color_probe = nullptr;
+                return probe.matched;
+            };
+            const auto meter_fill = IM_COL32(99, 150, 209, 255);
+            require(test_has_color(IM_COL32(145, 214, 173, 255)), "test is ready before pressing PTT");
+            require(!test_has_color(meter_fill), "the idle PTT gauge is empty");
+            const auto window_id = reinterpret_cast<XPLMWindowID>(&settings_window);
+            mouse_x = settings_window.left + 120;
+            mouse_y = settings_window.top - 125;
+            draw(1);
+            settings_window.handleMouseClickFunc(window_id, mouse_x, mouse_y, xplm_MouseDown, settings_window.refcon);
+            draw(1);
+            require(read_dataref(XSL_DATAREF_PTT_BUSY), "local microphone test started");
+            until([&] { return test_has_color(meter_fill); }, "incoming audio lights the PTT gauge");
+            settings_window.handleMouseClickFunc(window_id, mouse_x, mouse_y, xplm_MouseUp, settings_window.refcon);
+            require(!test_has_color(meter_fill), "releasing PTT clears the gauge");
+            until([] { return !read_dataref(XSL_DATAREF_PTT_BUSY); }, "local microphone test completed");
+            require(test_has_color(IM_COL32(145, 214, 173, 255)), "test returns to ready after transcription");
+            const auto microphone_report = copy_report("copied diagnostics after the microphone test");
+            const auto timing_pos = microphone_report.find(timing_heading);
+            require(timing_pos != std::string::npos &&
+                    microphone_report.find("Appui au premier bloc audio: ", timing_pos) != std::string::npos &&
+                    microphone_report.find("Premier bloc à la confirmation X‑Plane: ", timing_pos) != std::string::npos &&
+                    microphone_report.find("Relâchement au résultat: ", timing_pos) != std::string::npos &&
+                    microphone_report.find(": —", timing_pos) == std::string::npos,
+                    "all three available measurements are copied with the microphone test");
+
+            click(206, 28); // Test.
+            click(120, 220); // Test the built-in recording.
+            require(read_dataref(XSL_DATAREF_PTT_BUSY), "built-in recording test started");
+            until([] { return !read_dataref(XSL_DATAREF_PTT_BUSY); }, "built-in recording test completed");
+            const auto reference_report = copy_report("copied diagnostics after the built-in recording");
+            require(reference_report.find("Résultat depuis le lancement: ") != std::string::npos &&
+                    reference_report.find("Appui au premier bloc audio") == std::string::npos &&
+                    reference_report.find("Relâchement au résultat") == std::string::npos,
+                    "a file test replaces the microphone timings");
+
             for (int id : {2, 1}) {
                 AsPlugin as(id);
                 plugins[id].disable();
@@ -948,24 +1057,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        const auto copy_tool = root / "bin/wl-copy";
-        const char* block_tool = "if [ -e \"$XSL_TEST_CLIPBOARD.block\" ]; then\n"
-            "  echo $$ > \"$XSL_TEST_CLIPBOARD.pid\"\n"
-            "  exec sleep 15\n"
-            "fi\n";
-        std::ofstream(copy_tool) << "#!/bin/sh\n" << block_tool
-            << "[ -e \"$XSL_TEST_CLIPBOARD.fail\" ] && exit 1\ncat > \"$XSL_TEST_CLIPBOARD\"\n";
-        fs::permissions(copy_tool, fs::perms::owner_exec, fs::perm_options::add);
-        const auto paste_tool = root / "bin/wl-paste";
-        std::ofstream(paste_tool) << "#!/bin/sh\n" << block_tool << "sleep 0.05\ncat \"$XSL_TEST_CLIPBOARD\"\n";
-        fs::permissions(paste_tool, fs::perms::owner_exec, fs::perm_options::add);
-        const auto clipboard = root / "clipboard.txt";
-        const char* inherited_path = std::getenv("PATH");
-        const auto tool_path = (root / "bin").string() + ":" + (inherited_path ? inherited_path : "");
-        require(setenv("PATH", tool_path.c_str(), 1) == 0 &&
-                setenv("WAYLAND_DISPLAY", "xsl-test", 1) == 0 &&
-                setenv("XSL_TEST_CLIPBOARD", clipboard.c_str(), 1) == 0 &&
-                unsetenv("DISPLAY") == 0, "isolated clipboard fixture");
+        const auto clipboard = install_clipboard_fixture(root);
         const auto block = clipboard.string() + ".block";
         const auto marker = clipboard.string() + ".pid";
         std::ofstream(block) << "block";
@@ -1035,10 +1127,10 @@ int main(int argc, char** argv) {
         click(327, 28);
         draw(1);
         const auto draws_copy_feedback = [](ImU32 color) {
-            CopyFeedbackProbe probe{color};
-            copy_feedback_probe = &probe;
+            DrawColorProbe probe{color};
+            draw_color_probe = &probe;
             draw(1);
-            copy_feedback_probe = nullptr;
+            draw_color_probe = nullptr;
             return probe.matched;
         };
         const auto wait_for_copy_feedback = [&](ImU32 color) {

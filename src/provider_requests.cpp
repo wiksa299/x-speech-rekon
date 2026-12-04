@@ -46,14 +46,17 @@ void Provider::on_inference_event(InferenceEvent event, const Json& message, Clo
         next_memory_sample_ = {};
     }
     const auto session = event.id;
-    const bool level_event = event.kind == Kind::level || event.kind == Kind::capture;
-    if (session == test_session_ && level_event)
-        test_level_ = message.value("level", 0.0f);
-    if (session && session == microphone_test_.session && level_event && microphone_test_.capturing) {
+    const bool test_level = local_held_ && session == test_session_;
+    const bool guided_level = microphone_test_.capturing && session == microphone_test_.session;
+    if ((test_level || guided_level) && (event.kind == Kind::level || event.kind == Kind::capture)) {
         const auto level = std::clamp(message.value("level", 0.0f), 0.000001f, 1.0f);
-        microphone_test_.level = 20.0f * std::log10(level);
-        microphone_test_.peak = std::max(microphone_test_.peak, microphone_test_.level);
-        microphone_test_.capture_ms = message.at("capture_ms").get<uint32_t>();
+        const auto dbfs = 20.0f * std::log10(level);
+        if (test_level) test_level_dbfs_ = dbfs;
+        if (guided_level) {
+            microphone_test_.level = dbfs;
+            microphone_test_.peak = std::max(microphone_test_.peak, dbfs);
+            microphone_test_.capture_ms = message.at("capture_ms").get<uint32_t>();
+        }
     }
     const auto client = broker_.active_client(session);
     if (event.kind == Kind::result && event.code == XSL_OK && client) {
@@ -95,8 +98,8 @@ void Provider::dispatch_events() {
             apply_microphone_result(event);
             continue;
         }
-        const auto latency = update_activity(event);
-        if (event.client == local_client) apply_test_event(event, latency);
+        const auto* activity = update_activity(event);
+        if (event.client == local_client) apply_test_event(event, activity);
         else deliver_to_subscriber(event);
     }
 }
@@ -116,31 +119,27 @@ void Provider::apply_microphone_result(const Delivery& event) {
     }
 }
 
-std::optional<uint32_t> Provider::update_activity(const Delivery& event) {
-    std::optional<uint32_t> latency;
+const Activity* Provider::update_activity(const Delivery& event) {
+    auto* row = pending_activity(event.client, event.session);
     if (event.kind == XSL_CAPTURE_STARTED) {
-        if (auto* row = pending_activity(event.client, event.session)) {
+        if (row)
             row->progress.confirm_audio(Clock::now(), first_pcm(event.result));
-            if (row->progress.first_audio_at) last_capture_ = row->progress;
-        }
     } else if (event.kind == XSL_RESULT) {
         if (event.result.is_object()) {
             const auto text = event.result.find("text");
             if (text != event.result.end() && text->is_string())
                 window_.include_glyphs(text->get_ref<const std::string&>());
         }
-        if (auto* row = pending_activity(event.client, event.session)) {
+        if (row) {
             row->progress.record_audio(Clock::now(), first_pcm(event.result));
-            if (row->progress.first_audio_at) last_capture_ = row->progress;
             row->status = event.status;
             row->stage = event.stage;
             row->pending = false;
             record_incident(event.status, event.stage, row->source);
             if (event.status == XSL_OK && row->progress.processing_since) {
-                latency = static_cast<uint32_t>(
+                row->latency_ms = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         Clock::now() - *row->progress.processing_since).count());
-                row->latency_ms = latency;
             }
             if (event.result.is_object()) {
                 row->model = event.result.value("id", "");
@@ -150,26 +149,25 @@ std::optional<uint32_t> Provider::update_activity(const Delivery& event) {
             }
         }
     }
-    return latency;
+    return row;
 }
 
-void Provider::apply_test_event(const Delivery& event, std::optional<uint32_t> latency) {
+void Provider::apply_test_event(const Delivery& event, const Activity* activity) {
     if (event.session != test_session_) return;
     if (event.kind == XSL_CAPTURE_STARTED && local_held_) listening_ = true;
     if (event.kind == XSL_RESULT) {
         listening_ = local_held_ = false;
         test_pending_ = false;
-        test_level_ = 0;
         test_status_ = event.status;
         test_stage_ = event.stage;
         test_text_ = event.result.is_object() ? event.result.value("text", "") : "";
-        test_latency_ms_ = latency;
         if (event.status == XSL_OK && event.result.contains("timings") &&
             event.result.at("timings").is_object()) {
-            last_test_timings_ = event.result.at("timings");
-            last_test_timings_["id"] = event.result.at("id");
-            last_test_timings_["quant"] = event.result.at("quant");
-            last_timed_test_source_ = test_source_;
+            last_test_ = LastTest{test_source_, event.result.at("id").get<std::string>(),
+                event.result.at("quant").get<std::string>(), event.result.at("timings"),
+                activity ? activity->progress.first_audio_ms() : std::nullopt,
+                activity ? activity->progress.confirmation_ms() : std::nullopt,
+                activity ? activity->latency_ms : std::nullopt};
         }
     }
 }

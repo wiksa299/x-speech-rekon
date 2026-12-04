@@ -97,8 +97,8 @@ private:
     void dispatch_events();
     static void validate_result(const Json& message, bool microphone_test);
     void apply_microphone_result(const Delivery& event);
-    std::optional<uint32_t> update_activity(const Delivery& event);
-    void apply_test_event(const Delivery& event, std::optional<uint32_t> latency);
+    const Activity* update_activity(const Delivery& event);
+    void apply_test_event(const Delivery& event, const Activity* activity);
     void deliver_to_subscriber(const Delivery& event);
     void add_activity(int client, uint64_t session, uint32_t status, std::string name,
                       TestSource source, bool model_was_loaded, Clock::time_point now);
@@ -130,7 +130,6 @@ private:
     static const char* activity_status(uint32_t status, uint32_t stage, TestSource source);
     static TextTone request_status_tone(uint32_t status);
     static const char* test_source_label(TestSource source);
-    static const char* latency_label(TestSource source);
     static void setting_tooltip(const char* key);
     static void settings_label(const char* key, const char* hint = nullptr);
     static bool begin_paired_fields(const char* id);
@@ -150,6 +149,7 @@ private:
     bool draw_microphone_selector();
     void draw_microphone_page();
     void draw_microphone_levels();
+    static void draw_microphone_meter(float level, float peak = -60.f);
     void leave_microphone_page();
     void clear_microphone_test();
     void draw_test_page();
@@ -210,20 +210,24 @@ private:
     std::optional<Profile> startup_profile_;
     Profile last_queued_good_;
     uint64_t next_ticket_ = 0, downloaded_ = 0, download_total_ = 0, test_session_ = 0;
-    std::optional<ActivityProgress> last_capture_;
     bool ticking_ = false, scan_truncated_ = false;
     FileRequest scan_ticket_, identify_ticket_, browse_ticket_, download_ticket_, wav_ticket_, memory_ticket_;
     uint32_t engine_status_ = XSL_ENGINE_RESTARTING, test_status_ = XSL_OK;
     uint32_t test_stage_ = XSL_STAGE_NONE;
     const char* engine_failure_ = nullptr;
     TestSource test_source_ = TestSource::microphone;
-    std::optional<uint32_t> test_latency_ms_;
     bool wav_picker_failed_ = false, folder_picker_failed_ = false, scan_error_ = false, catalog_error_ = false;
-    float test_level_ = 0;
+    float test_level_dbfs_ = -60.f;
     MicrophoneTest microphone_test_;
     bool microphone_page_active_ = false;
-    Json engine_memory_, last_test_timings_;
-    TestSource last_timed_test_source_ = TestSource::microphone;
+    struct LastTest {
+        TestSource source;
+        std::string model, quantization;
+        Json inference;
+        std::optional<uint32_t> first_audio_ms, confirmation_ms, result_ms;
+    };
+    std::optional<LastTest> last_test_;
+    Json engine_memory_;
     Clock::time_point next_memory_sample_{};
     bool model_error_ = false, boot_selection_ = true, shutting_down_ = false;
     bool model_picker_edited_ = false;

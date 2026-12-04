@@ -60,12 +60,6 @@ TextTone Provider::request_status_tone(uint32_t status) {
     }
 }
 
-const char* Provider::latency_label(TestSource source) {
-    return source == TestSource::microphone ?
-        tr("release_latency") :
-        tr("test_latency");
-}
-
 void Provider::setting_tooltip(const char* key) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled) &&
         ImGui::BeginTooltip()) {
@@ -130,12 +124,12 @@ void Provider::draw() {
     }
 
     xsl::push_settings_style();
-    if (ImGui::BeginTabBar("provider-pages", ImGuiTabBarFlags_DrawSelectedOverline)) {
-        if (ImGui::BeginTabItem(ui_label("settings"))) {
+    if (begin_settings_tabs("provider-pages")) {
+        if (begin_settings_tab(ui_label("settings"))) {
             draw_page("settings-scroll", &Provider::draw_settings);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(ui_label("microphone"))) {
+        if (begin_settings_tab(ui_label("microphone"))) {
             if (!microphone_page_active_ && broker_.ready()) engine_.send({{"type", "microphones"}});
             microphone_page_active_ = true;
             draw_page("microphone-scroll", &Provider::draw_microphone_page);
@@ -143,15 +137,15 @@ void Provider::draw() {
         } else if (microphone_page_active_) {
             leave_microphone_page();
         }
-        if (ImGui::BeginTabItem(ui_label("test"))) {
+        if (begin_settings_tab(ui_label("test"))) {
             draw_page("test-scroll", &Provider::draw_test_page);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(ui_label("activity"))) {
+        if (begin_settings_tab(ui_label("activity"))) {
             draw_page("activity-scroll", &Provider::draw_activity);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(ui_label("diagnostics"))) {
+        if (begin_settings_tab(ui_label("diagnostics"))) {
             draw_page("diagnostic-scroll", &Provider::draw_diagnostic);
             ImGui::EndTabItem();
         }

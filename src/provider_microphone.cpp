@@ -177,11 +177,30 @@ void Provider::draw_microphone_page() {
     ImGui::EndChild();
 }
 
+void Provider::draw_microphone_meter(float level, float peak) {
+    const auto pos = ImGui::GetCursorScreenPos();
+    const auto left = ImGui::GetCursorPosX();
+    const float width = std::max(1.f, ImGui::GetContentRegionAvail().x);
+    constexpr float height = 12.f;
+    const auto x = [&](float db) { return pos.x + width * (1 + std::clamp(db, -60.f, 0.f) / 60.f); };
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(pos, {pos.x + width, pos.y + height}, ImGui::GetColorU32(ImGuiCol_FrameBg), 3);
+    const auto segment = [&](float low, float high, ImU32 fill) {
+        if (level > low) draw->AddRectFilled({x(low), pos.y}, {x(std::min(high, level)), pos.y + height}, fill);
+    };
+    segment(-60, -18, IM_COL32(99, 150, 209, 255));
+    segment(-18, -6, IM_COL32(111, 195, 155, 255));
+    segment(-6, -2, IM_COL32(234, 192, 117, 255));
+    segment(-2, 0, IM_COL32(239, 143, 143, 255));
+    if (peak > -60) draw->AddLine({x(peak), pos.y - 2}, {x(peak), pos.y + height + 2}, IM_COL32_WHITE, 2);
+    ImGui::Dummy({width, height});
+    ImGui::TextDisabled("-60");
+    ImGui::SameLine(std::max(10.f, left + width - ImGui::CalcTextSize("0 dBFS").x));
+    ImGui::TextDisabled("0 dBFS");
+}
+
 void Provider::draw_microphone_levels() {
     auto& take = microphone_test_;
-    const auto left = ImGui::GetCursorPosX();
-    const auto room = ImGui::GetContentRegionAvail().x;
-    window_.section_heading(tr("microphone_check"));
     const char* status = status_label(take.status);
     const char* guide = tr("microphone_test_instructions");
     ImVec4 color = text_color(request_status_tone(take.status));
@@ -226,30 +245,8 @@ void Provider::draw_microphone_levels() {
         status = status_label(XSL_BUSY);
         color = amber_text;
     }
-    const auto status_width = ImGui::CalcTextSize(status).x;
-    if (ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x + status_width <= room)
-        ImGui::SameLine(left + room - status_width);
-    ImGui::TextColored(color, "%s", status);
-
-    const auto pos = ImGui::GetCursorScreenPos();
-    const float width = std::max(1.f, ImGui::GetContentRegionAvail().x);
-    constexpr float height = 12.f;
-    const auto x = [&](float db) { return pos.x + width * (1 + std::clamp(db, -60.f, 0.f) / 60.f); };
-    auto* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(pos, {pos.x + width, pos.y + height}, ImGui::GetColorU32(ImGuiCol_FrameBg), 3);
-    const float level = take.capturing ? take.level : take.peak;
-    const auto segment = [&](float low, float high, ImU32 fill) {
-        if (level > low) draw->AddRectFilled({x(low), pos.y}, {x(std::min(high, level)), pos.y + height}, fill);
-    };
-    segment(-60, -18, IM_COL32(99, 150, 209, 255));
-    segment(-18, -6, IM_COL32(111, 195, 155, 255));
-    segment(-6, -2, IM_COL32(234, 192, 117, 255));
-    segment(-2, 0, IM_COL32(239, 143, 143, 255));
-    if (take.peak > -60) draw->AddLine({x(take.peak), pos.y - 2}, {x(take.peak), pos.y + height + 2}, IM_COL32_WHITE, 2);
-    ImGui::Dummy({width, height});
-    ImGui::TextDisabled("-60");
-    ImGui::SameLine(std::max(10.f, ImGui::GetCursorPosX() + width - ImGui::CalcTextSize("0 dBFS").x));
-    ImGui::TextDisabled("0 dBFS");
+    window_.section_status_heading(tr("microphone_check"), status, color);
+    draw_microphone_meter(take.capturing ? take.level : take.peak, take.peak);
 
     if (ImGui::BeginTable("mic-stats", 3, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableNextColumn();

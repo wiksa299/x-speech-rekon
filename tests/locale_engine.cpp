@@ -36,6 +36,16 @@ int locale_test_engine() {
     Json cmd;
     Json deferred_identification;
     std::string language;
+    bool diagnostic_timings = false;
+    const auto emit_transcript = [&](const Json& session) {
+        Json result = {{"type", "result"}, {"status", XSL_OK}, {"session", session},
+            {"text", "Heading select."}, {"language", language}, {"vocabulary", XSL_VOCAB_NONE},
+            {"capture_ms", 500}, {"compute_ms", 10}};
+        if (diagnostic_timings)
+            result["timings"] = {{"already_loaded", true}, {"audio_ms", 2}, {"encode_ms", 5},
+                {"decode_ms", 3}, {"compute", "CPU"}};
+        emit(result);
+    };
     while (read_frame(std::cin, cmd)) {
         const auto type = cmd.at("type").get<std::string>();
         if (type == "fixture_telemetry_pressure") {
@@ -119,13 +129,15 @@ int locale_test_engine() {
                 emit({{"type", "capture"}, {"session", cmd.at("session")}, {"capture_ms", 0}, {"level", 0.0}});
             } else {
                 language = cmd.at("language").get<std::string>();
-                emit({{"type", "capture"}, {"session", cmd.at("session")}, {"first_audio_ns", monotonic_ns()}});
+                diagnostic_timings = cmd.value("diagnostic_timings", false);
+                if (cmd.value("wav", "").empty())
+                    emit({{"type", "capture"}, {"session", cmd.at("session")},
+                          {"first_audio_ns", monotonic_ns()}, {"level", 0.25f}});
+                else emit_transcript(cmd.at("session"));
             }
             if (deferred_identification.is_object()) emit(std::exchange(deferred_identification, nullptr));
         } else if (type == "end") {
-            emit({{"type", "result"}, {"status", XSL_OK}, {"session", cmd.at("session")},
-                  {"text", "Heading select."}, {"language", language}, {"vocabulary", XSL_VOCAB_NONE},
-                  {"capture_ms", 500}, {"compute_ms", 10}});
+            emit_transcript(cmd.at("session"));
             if (std::getenv("XSL_TEST_EXIT_AFTER_RESULT")) {
                 // Flush the result, close its pipe and simulate a hung helper.
                 // Restart must reap this process before removing its scratch files.

@@ -21,6 +21,7 @@ namespace {
 constexpr int resize_grip_size = 18;
 constexpr int max_window_extent = 32767;
 constexpr std::size_t max_input_glyphs = 4096;
+constexpr ImVec2 tab_padding{10.f, 7.f};
 constexpr ImWchar base_glyphs[] = {0x0020, 0x052f, 0x2000, 0x206f, 0};
 namespace fs = std::filesystem;
 using FontFace = std::pair<fs::path, int>;
@@ -87,6 +88,7 @@ void push_settings_style() {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {10, 6});
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6);
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 6);
+    ImGui::PushStyleVar(ImGuiStyleVar_TabBarOverlineSize, 2.f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, {0.164f, 0.176f, 0.199f, 1});
     ImGui::PushStyleColor(ImGuiCol_PopupBg, {0.16f, 0.176f, 0.199f, 1});
     ImGui::PushStyleColor(ImGuiCol_Border, {0.25f, 0.27f, 0.30f, 1});
@@ -95,21 +97,52 @@ void push_settings_style() {
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.23f, 0.45f, 0.68f, 1});
     ImGui::PushStyleColor(ImGuiCol_Tab, {0.165f, 0.187f, 0.225f, 1});
     ImGui::PushStyleColor(ImGuiCol_TabSelected, {0.21f, 0.32f, 0.48f, 1});
+    ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline, IM_COL32(66, 150, 250, 255));
 }
 
 void pop_settings_style() {
-    ImGui::PopStyleColor(8);
-    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(9);
+    ImGui::PopStyleVar(5);
+}
+
+bool begin_settings_tabs(const char* id) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, tab_padding);
+    ImGui::PushStyleVar(ImGuiStyleVar_TabBarBorderSize, 0.f);
+    const bool visible = ImGui::BeginTabBar(id, ImGuiTabBarFlags_DrawSelectedOverline);
+    ImGui::PopStyleVar(2);
+    if (!visible) return false;
+    // Draw the separator in the border color, independent of the selected tab.
+    const auto& rect = ImGui::GetCurrentTabBar()->BarRect;
+    ImGui::GetWindowDrawList()->AddRectFilled({rect.Min.x, rect.Max.y - 1.f}, rect.Max,
+                                             ImGui::GetColorU32(ImGuiCol_Border));
+    return true;
+}
+
+bool begin_settings_tab(const char* label) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, tab_padding);
+    const bool selected = ImGui::BeginTabItem(label);
+    ImGui::PopStyleVar();
+    return selected;
 }
 
 bool begin_scroll_page(const char* id) {
+    constexpr float end_gap = 8.f;
+    constexpr ImU32 track_color = IM_COL32(33, 33, 36, 255);
+    const auto cursor = ImGui::GetCursorScreenPos();
+    const auto* tabs = ImGui::GetCurrentTabBar();
+    const float top = (tabs ? tabs->BarRect.Max.y : cursor.y) + end_gap;
+    const float bottom = ImGui::GetCurrentWindow()->InnerRect.Max.y - end_gap;
+    ImGui::SetCursorScreenPos({cursor.x, top});
     auto* parent_draw = ImGui::GetWindowDrawList();
-    const auto track_color = ImGui::GetColorU32(ImGuiCol_ScrollbarBg);
     // ImGui can draw child decorations in the parent. Layer the track below the native grab.
     parent_draw->ChannelsSplit(2);
     parent_draw->ChannelsSetCurrent(1);
     ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32(0, 0, 0, 0));
-    const bool visible = ImGui::BeginChild(id, {}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    // Inset the viewport so the native thumb and the painted track use the same bounds.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.f, std::max(0.f, cursor.y - top)});
+    const bool visible = ImGui::BeginChild(id, {0.f, std::max(4.f, bottom - top)},
+        ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleVar();
     ImGui::PopStyleColor();
     auto& page = *ImGui::GetCurrentWindow();
     if (visible && page.ScrollbarY) {
@@ -413,6 +446,18 @@ void Window::section_heading(const char* text, bool field_label) const {
     ImGui::PopStyleColor();
     ImGui::PopFont();
     if (field_label) ImGui::PopStyleVar();
+}
+
+void Window::section_status_heading(const char* heading, const char* status, ImVec4 color) const {
+    const auto left = ImGui::GetCursorPosX();
+    const auto room = ImGui::GetContentRegionAvail().x;
+    section_heading(heading);
+    const auto status_width = ImGui::CalcTextSize(status).x;
+    if (ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x + status_width <= room)
+        ImGui::SameLine(left + room - status_width);
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextWrapped("%s", status);
+    ImGui::PopStyleColor();
 }
 
 void Window::transcript(const char* text) const {

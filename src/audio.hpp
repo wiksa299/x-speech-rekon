@@ -18,7 +18,6 @@ struct Recording {
     const bool microphone_test;
     std::atomic<size_t> count{0};
     std::atomic<int64_t> first_audio_ns{0};
-    std::atomic<float> level{0};
     std::atomic<uint32_t> error{XSL_OK};
     std::atomic<bool> closed{false};
     std::atomic<bool> disconnected{false};
@@ -48,7 +47,7 @@ public:
 
     void prepare(const std::string& microphone);
     void reset();
-    void record(Recording& target, const std::string& microphone, const fs::path& injection,
+    void record(Recording& target, const std::string& microphone, const fs::path& injection, bool interval_peaks,
                 const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
                 const std::function<void(float, bool, size_t)>& report);
 

@@ -614,7 +614,8 @@ private:
 
     void capture_audio(MicrophoneCapture& microphone, Control& control) {
         const auto& request = control.request;
-        microphone.record(control.recording, request.microphone, request.injection, control.released, control.cancelled,
+        microphone.record(control.recording, request.microphone, request.injection,
+            request.microphone_test || request.timings, control.released, control.cancelled,
             [&](float level, bool started, size_t count) {
                 Json event = {{"type", started ? "capture" : "level"}, {"session", control.request.session}, {"level", level}};
                 if (started) event["first_audio_ns"] = control.recording.first_audio_ns.load();

@@ -44,7 +44,8 @@ struct CaptureState {
     Recording& target;
     const std::atomic<bool>& released;
     const std::atomic<bool>& cancelled;
-    std::atomic<float> interval_peak{0};
+    const bool interval_peaks;
+    std::atomic<float> level{0};
     void append(const float* samples, size_t frames) {
         if (!samples || released || cancelled) return;
         const auto offset = target.count.load(std::memory_order_relaxed);
@@ -53,10 +54,11 @@ struct CaptureState {
         std::memcpy(target.samples.data() + offset, samples, available * sizeof(float));
         float peak = 0;
         for (size_t i = 0; i < available; ++i) peak = std::max(peak, std::abs(samples[i]));
-        target.level = std::min(1.0f, peak);
-        if (target.microphone_test) {
-            auto last = interval_peak.load(std::memory_order_relaxed);
-            while (last < peak && !interval_peak.compare_exchange_weak(last, peak, std::memory_order_relaxed)) {}
+        if (interval_peaks) {
+            auto last = level.load(std::memory_order_relaxed);
+            while (last < peak && !level.compare_exchange_weak(last, peak, std::memory_order_relaxed)) {}
+        } else {
+            level.store(std::min(1.0f, peak), std::memory_order_relaxed);
         }
         if (!offset) target.first_audio_ns.store(monotonic_ns(), std::memory_order_relaxed);
         target.count.store(offset + available, std::memory_order_release);
@@ -359,17 +361,17 @@ void MicrophoneCapture::prepare(const std::string& microphone) {
     if (device->open()) prepared_ = std::move(device);
 }
 
-void MicrophoneCapture::record(Recording& target, const std::string& microphone, const fs::path& injection,
+void MicrophoneCapture::record(Recording& target, const std::string& microphone, const fs::path& injection, bool interval_peaks,
                               const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
                               const std::function<void(float, bool, size_t)>& report) {
     struct CloseFlag { Recording& value; ~CloseFlag() { value.closed = true; } } close{target};
-    CaptureState state{target, released, cancelled};
+    CaptureState state{target, released, cancelled, interval_peaks};
     if (released || cancelled) return;
     if (!injection.empty()) {
         const auto samples = read_wav(injection);
         if (samples.empty()) { target.error = XSL_BAD_REQUEST; return; }
         state.append(samples.data(), samples.size());
-        if (target.count) report(target.level, true, target.count);
+        if (target.count) report(std::min(1.0f, state.level.load(std::memory_order_relaxed)), true, target.count);
         if (target.microphone_test) return;
         while (!released && !cancelled) std::this_thread::sleep_for(5ms);
         return;
@@ -410,8 +412,8 @@ void MicrophoneCapture::record(Recording& target, const std::string& microphone,
         }
         if (target.disconnected) break;
         if (count && (!started || now >= next_level)) {
-            const auto level = target.microphone_test ? state.interval_peak.exchange(0, std::memory_order_relaxed) :
-                target.level.load(std::memory_order_relaxed);
+            const auto level = interval_peaks ? state.level.exchange(0, std::memory_order_relaxed) :
+                state.level.load(std::memory_order_relaxed);
             report(level, !started, count);
             started = true;
             next_level = now + 100ms;

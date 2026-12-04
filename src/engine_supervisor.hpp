@@ -22,7 +22,7 @@ public:
         Fault fault = Fault::none;
     };
 
-    explicit EngineSupervisor(fs::path executable, Process::MonitorSink monitor = {});
+    explicit EngineSupervisor(fs::path executable);
     ~EngineSupervisor();
     bool restart(Clock::time_point now, bool automatic);
     bool suspend();

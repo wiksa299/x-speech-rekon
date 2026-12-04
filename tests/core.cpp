@@ -2,7 +2,6 @@
 #include "activity.hpp"
 #include "preferences_writer.hpp"
 #include "file_lock.hpp"
-#include "monitor_pcm.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -239,37 +238,6 @@ static void test_engine_control_recovery() {
             "a new helper uses current audio settings and clears the old deadline");
 }
 
-static void test_monitor_pcm() {
-    MonitorPcm pcm;
-    pcm.reset(sample_rate);
-    const float samples[] = {-1.0f, .5f, 0.f, 1.0f};
-    pcm.offer(encode_monitor_pcm(samples, 4, .5f));
-    pcm.offer("00ffzzzz");
-    int16_t output[6]{};
-    pcm.read(output, 4);
-    require(output[0] == -16383 && output[1] == 8191 && output[2] == 0 && output[3] == 16383,
-            "monitor PCM preserves sample order, sign and configured gain");
-    pcm.read(output, 2);
-    require(output[0] == 0 && output[1] == 0, "an invalid block is ignored and an empty stream plays silence");
-    std::array<float, monitor_packet_frames(sample_rate)> full{};
-    full.fill(1);
-    auto packet = encode_monitor_pcm(full.data(), full.size(), 1);
-    const auto packets = (sample_rate / 10) / full.size();
-    for (size_t i = 0; i <= packets; ++i) pcm.offer(packet);
-    std::array<int16_t, monitor_packet_frames(sample_rate)> received{};
-    for (size_t i = 0; i < packets; ++i) {
-        pcm.read(received.data(), received.size());
-        require(received.front() == 32767 && received.back() == 32767, "queue retains full packets in order");
-    }
-    pcm.read(output, 1);
-    require(received.back() == 32767 && output[0] == 0,
-            "a saturated monitor buffer drops a block rather than accumulating latency");
-    pcm.offer(packet);
-    pcm.reset(sample_rate);
-    pcm.read(output, 6);
-    require(!output[0], "a new monitoring session starts with silence");
-}
-
 static void test_cpu_memory_reload() {
     for (const auto policy : {LoadPolicy::on_use, LoadPolicy::on_activate}) {
         std::vector<Json> sent;
@@ -328,7 +296,6 @@ int main(int argc, char** argv) {
         test_download_cleanup(argv[1], models);
         test_engine_control_recovery();
         test_cpu_memory_reload();
-        test_monitor_pcm();
         auto now = Clock::time_point{};
         ActivityProgress microphone;
         microphone.requested_at = now;
@@ -390,15 +357,6 @@ int main(int argc, char** argv) {
         const auto confirm_configuration = [&](uint32_t state = XSL_MODEL_UNLOADED) {
             require(requests.back().at("type") == "configure", "configuration sent");
             broker.accept({{"type", "state"}, {"generation", requests.back().at("generation")}, {"state", state}}, now);
-        };
-        const auto begin_with_gain = [&](int sender, uint32_t percent) {
-            XslPttBeginRequest command{};
-            command.request.version = XSL_ABI_VERSION;
-            command.request.struct_size = sizeof(command);
-            command.request.operation = XSL_PTT_BEGIN;
-            command.monitor_gain_percent = percent;
-            broker.request(sender, command.request, now);
-            return command.request;
         };
         {
             Json config;
@@ -492,7 +450,6 @@ int main(int argc, char** argv) {
         deliveries.clear();
 
         Settings settings;
-        settings.sidetone = true;
         settings.cpu_threads = 3;
         settings.profile = {"parakeet-tdt-0.6b-v3", "Q8_0", "revision", "/fixture"};
         broker.set_settings(settings, now);
@@ -523,14 +480,8 @@ int main(int argc, char** argv) {
         settings.vocabulary_weight = 1.5f;
         broker.set_settings(settings, now);
 
-        const auto sent_before_invalid_gain = requests.size();
-        require(begin_with_gain(1, 101).status == XSL_BAD_REQUEST &&
-                requests.size() == sent_before_invalid_gain, "invalid gain does not start a session");
         const auto one = request(1, XSL_PTT_BEGIN);
         require(one.status == XSL_OK && one.session > 0, "begin one");
-        require(requests.back().at("stream_monitor") == true, "microphone monitoring forwarded to engine");
-        require(requests.back().at("low_latency_monitoring") == false, "standard monitoring by default");
-        require(requests.back().at("monitor_gain_percent") == XSL_DEFAULT_MONITOR_GAIN_PERCENT, "default monitoring level");
         require(requests.back().at("terms") == Json::array({"flight level"}), "snapshot");
         require(requests.back().at("beam_width") == 3 && requests.back().at("vocabulary_weight") == 1.5f,
                 "decode settings snapshot");
@@ -560,14 +511,9 @@ int main(int argc, char** argv) {
                 "targeted delivery of ranked text");
         require(requests.size() == sent_before_result && broker.service_ready() && broker.settings().cpu_threads == 2 &&
                 broker.settings().reduce_cpu_memory, "CPU settings apply without restarting or reconfiguring the engine");
-        settings.low_latency_monitoring = true;
-        settings.monitor_gain_percent = 27;
-        broker.set_settings(settings, now);
-        const auto two = begin_with_gain(1, 40);
-        require(two.status == XSL_OK && requests.back().at("stream_monitor") == true &&
-                requests.back().at("monitor_gain_percent") == 40 && requests.back().at("low_latency_monitoring") == true,
-                "gain and low-latency mode apply to this capture");
-        require(requests.back().at("terms") == Json::array({"ready"}), "new vocabulary");
+        const auto two = request(1, XSL_PTT_BEGIN);
+        require(two.status == XSL_OK && requests.back().at("terms") == Json::array({"ready"}),
+                "new vocabulary");
         require(requests.back().at("cpu_threads") == 2, "the next PTT uses the new thread count");
         require(requests.back().at("reduce_cpu_memory") == true, "the next PTT carries the saved model load policy");
         now += 3s;
@@ -580,8 +526,7 @@ int main(int argc, char** argv) {
         settings.vocabulary_enabled = false;
         broker.set_settings(settings, now);
         const auto three = request(2, XSL_PTT_BEGIN);
-        require(three.status == XSL_OK && requests.back().at("monitor_gain_percent") == 27,
-                "base PTT uses configured gain after another session overrides it");
+        require(three.status == XSL_OK, "begin without lexical bias");
         require(requests.back().at("terms").empty(),
                 "lexical bias switch suppresses terms without changing the registration");
         broker.accept({{"type", "capture"}, {"session", three.session}}, now);
@@ -597,11 +542,8 @@ int main(int argc, char** argv) {
         settings.beam_width = 1;
         settings.vocabulary_weight = -1.0f;
         broker.set_settings(settings, now);
-        const auto early = begin_with_gain(2, 0);
-        require(early.status == XSL_OK && requests.back().at("stream_monitor") == false &&
-                requests.back().at("low_latency_monitoring") == false,
-                "zero gain uses capture without monitoring");
-        require(request(2, XSL_PTT_END, early.session).status == XSL_OK, "early end");
+        const auto early = request(2, XSL_PTT_BEGIN);
+        require(early.status == XSL_OK && request(2, XSL_PTT_END, early.session).status == XSL_OK, "early end");
         const auto before_late_capture = deliveries.size();
         broker.accept({{"type", "capture"}, {"session", early.session}}, now + 100ms);
         require(deliveries.size() == before_late_capture, "capture after release is not delivered");
@@ -614,8 +556,7 @@ int main(int argc, char** argv) {
         const auto generation = requests.back().at("generation");
         broker.accept({{"type", "state"}, {"generation", generation}, {"state", XSL_MODEL_READY}}, now);
         uint64_t local = 0;
-        require(broker.begin_local({}, now, local) == XSL_OK && requests.back().at("monitor_gain_percent") == 27,
-                "local PTT uses configured gain");
+        require(broker.begin_local({}, now, local) == XSL_OK, "local PTT starts");
         broker.accept({{"type", "result"}, {"session", local}, {"status", XSL_NO_AUDIO}}, now);
         const auto warm = request(1, XSL_PTT_BEGIN);
         broker.accept({{"type", "capture"}, {"session", warm.session}}, now);
@@ -686,16 +627,15 @@ int main(int argc, char** argv) {
                 !Profile{"unknown-profile", {}, {}, {}, {}}.supported(), "supported profile set");
         const XslString registered{"autopilot", 9}, override_term{"gear", 4};
         require(request(1, XSL_SET_VOCABULARY, 0, &registered, 1).status == XSL_OK, "register ordinary vocabulary");
-        struct OlderBeginRequest { XslPttBeginRequest begin; XslString extension; } hints{};
-        hints.begin = {{XSL_ABI_VERSION, sizeof(hints), XSL_PTT_BEGIN}, 25};
-        hints.begin.request.terms = &override_term;
-        hints.begin.request.term_count = 1;
-        hints.extension = {"cockpit", 7};
-        broker.request(1, hints.begin.request, now);
-        require(hints.begin.request.status == XSL_OK && requests.back().at("terms") == Json::array({"autopilot"}) &&
-                requests.back().at("monitor_gain_percent") == 25 && !requests.back().contains("context"),
-                "larger ABI v1 payload uses the registered vocabulary");
-        broker.accept({{"type", "result"}, {"session", hints.begin.request.session}, {"status", XSL_NO_AUDIO}}, now);
+        struct ExtendedRequest { XslRequest request; uint64_t extension; } hints{};
+        hints.request = {XSL_ABI_VERSION, sizeof(hints), XSL_PTT_BEGIN};
+        hints.request.terms = &override_term;
+        hints.request.term_count = 1;
+        hints.extension = 0xff;
+        broker.request(1, hints.request, now);
+        require(hints.request.status == XSL_OK && requests.back().at("terms") == Json::array({"autopilot"}) &&
+                hints.extension == 0xff, "larger ABI v1 payload uses only the base request");
+        broker.accept({{"type", "result"}, {"session", hints.request.session}, {"status", XSL_NO_AUDIO}}, now);
         const auto at_stop = request(2, XSL_PTT_BEGIN);
         require(at_stop.status == XSL_OK, "active take at shutdown");
         const auto before_stop = deliveries.size();

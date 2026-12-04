@@ -77,9 +77,6 @@ CHECK_FIELD(XslRequest, quantization, 112);
 CHECK_VALUE(sizeof(((XslRequest *)0)->model_id), 64);
 CHECK_VALUE(sizeof(((XslRequest *)0)->quantization), 16);
 
-CHECK_TYPE(XslPttBeginRequest, 136, 8);
-CHECK_FIELD(XslPttBeginRequest, request, 0);
-CHECK_FIELD(XslPttBeginRequest, monitor_gain_percent, 128);
 
 CHECK_TYPE(XslEvent, 96, 8);
 CHECK_FIELD(XslEvent, version, 0);

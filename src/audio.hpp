@@ -39,11 +39,6 @@ private:
     std::unique_ptr<Device> device_;
 };
 
-struct AudioInput {
-    std::string microphone;
-    bool native_capture = false;
-};
-
 class MicrophoneCapture {
 public:
     MicrophoneCapture();
@@ -51,12 +46,11 @@ public:
     MicrophoneCapture(const MicrophoneCapture&) = delete;
     MicrophoneCapture& operator=(const MicrophoneCapture&) = delete;
 
-    void prepare(const AudioInput& input);
+    void prepare(const std::string& microphone);
     void reset();
-    void record(Recording& target, const AudioInput& input, const fs::path& injection,
+    void record(Recording& target, const std::string& microphone, const fs::path& injection,
                 const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
-                const std::function<void(float, bool, size_t, const std::string&)>& report,
-                const std::function<void(uint32_t, const float*, size_t)>& monitor);
+                const std::function<void(float, bool, size_t)>& report);
 
 private:
     struct Device;

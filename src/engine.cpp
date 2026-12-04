@@ -2,7 +2,6 @@
 #include "desktop.hpp"
 #include "fluid_weights.hpp"
 #include "models.hpp"
-#include "monitor_pcm.hpp"
 #include "preferences_writer.hpp"
 
 #include <transcribe.h>
@@ -34,36 +33,29 @@
 namespace xsl {
 namespace {
 
-AudioInput audio_input(const Json& request) {
-    return {request.value("microphone", ""), request.value("native_capture", false)};
-}
-
 struct Begin {
     explicit Begin(const Json& request)
         : session(protocol_id(request, "session")),
           generation(request.contains("generation") ? protocol_id(request, "generation") : 0),
-          input(audio_input(request)), wav(fs::u8path(request.value("wav", ""))),
+          microphone(request.value("microphone", "")), wav(fs::u8path(request.value("wav", ""))),
           injection(fs::u8path(request.value("injection", ""))),
           terms(request.value("terms", std::vector<std::string>{})), language(request.value("language", "")),
-          gain(std::min(request.value("monitor_gain_percent", XSL_DEFAULT_MONITOR_GAIN_PERCENT),
-                        XSL_MAX_MONITOR_GAIN_PERCENT)),
           cpu_threads(request.value("cpu_threads", 0)),
           beam(std::clamp(request.value("beam_width", 1), 1, int(XSL_MAX_CANDIDATES))),
           boost(std::clamp(request.value("vocabulary_weight", -1.0f), -1.0f, 4.0f)),
           microphone_test(request.value("microphone_test", false)), timings(request.value("diagnostic_timings", false)),
-          early(request.value("early", false)), stream_monitor(request.value("stream_monitor", false)),
+          early(request.value("early", false)),
           reduce_cpu_memory(request.value("reduce_cpu_memory", false)) {
         if (microphone_test && !wav.empty()) throw std::invalid_argument("Invalid begin request");
     }
     uint64_t session, generation;
-    AudioInput input;
+    std::string microphone;
     fs::path wav, injection;
     std::vector<std::string> terms;
     std::string language;
-    uint32_t gain;
     int cpu_threads, beam;
     float boost;
-    bool microphone_test, timings, early, stream_monitor, reduce_cpu_memory;
+    bool microphone_test, timings, early, reduce_cpu_memory;
 };
 
 struct Configure {
@@ -79,7 +71,7 @@ struct Configure {
 };
 
 struct Unload { uint64_t generation; };
-struct AudioPreparation { bool enabled; AudioInput input; };
+struct AudioPreparation { bool enabled; std::string microphone; };
 
 std::optional<uint64_t> resident_bytes() {
 #ifdef _WIN32
@@ -240,7 +232,7 @@ private:
             if (microphone_playing_ == session) microphone_playing_ = 0;
             if (type == "mic_clear" && microphone_take_ == session) microphone_take_ = 0;
         } else if (type == "prepare_audio") {
-            pending_audio_ = AudioPreparation{message.value("enabled", false), audio_input(message)};
+            pending_audio_ = AudioPreparation{message.value("enabled", false), message.value("microphone", "")};
         } else if (type == "microphones") {
             enumerate_microphones_ = true;
         } else if (type == "cancel_file") {
@@ -586,7 +578,7 @@ private:
 
     void capture_loop() {
         MicrophoneCapture microphone;
-        std::optional<AudioInput> preferred;
+        std::optional<std::string> preferred;
         for (;;) {
             std::optional<AudioPreparation> settings;
             std::shared_ptr<Control> job;
@@ -599,7 +591,7 @@ private:
                 job = std::exchange(capture_job_, {});
             }
             if (settings) {
-                preferred = settings->enabled ? std::optional<AudioInput>{std::move(settings->input)} : std::nullopt;
+                preferred = settings->enabled ? std::optional{std::move(settings->microphone)} : std::nullopt;
                 if (preferred && !job && !stopping_) microphone.prepare(*preferred);
                 if (!preferred) microphone.reset();
             }
@@ -622,27 +614,14 @@ private:
 
     void capture_audio(MicrophoneCapture& microphone, Control& control) {
         const auto& request = control.request;
-        std::function<void(uint32_t, const float*, size_t)> monitor;
-        if (request.stream_monitor && request.gain && !request.microphone_test) {
-            monitor = [&](uint32_t rate, const float* samples, size_t count) {
-                if (control.released || control.cancelled) return;
-                std::unique_lock lock(output_, std::try_to_lock);
-                if (!lock) return;
-                const Json event{{"type", "monitor_pcm"}, {"session", request.session}, {"rate", rate},
-                                 {"pcm", encode_monitor_pcm(samples, count, request.gain / 100.f)}};
-                std::cout << wire_frame(event) << std::flush;
-            };
-        }
-        microphone.record(control.recording, request.input, request.injection, control.released, control.cancelled,
-            [&](float level, bool started, size_t count, const std::string& name) {
+        microphone.record(control.recording, request.microphone, request.injection, control.released, control.cancelled,
+            [&](float level, bool started, size_t count) {
                 Json event = {{"type", started ? "capture" : "level"}, {"session", control.request.session}, {"level", level}};
                 if (started) event["first_audio_ns"] = control.recording.first_audio_ns.load();
-                if (control.recording.microphone_test) {
+                if (control.recording.microphone_test)
                     event["capture_ms"] = count * 1000 / sample_rate;
-                    if (started) event["microphone"] = name;
-                }
                 publish(event);
-            }, monitor);
+            });
     }
 
     Json transcribe(Control& control);

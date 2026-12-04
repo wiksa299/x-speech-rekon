@@ -1,5 +1,4 @@
 #include "core.hpp"
-#include "monitor_pcm.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -64,11 +63,10 @@ static void close_pipe(Pipe& pipe) {
 #endif
 
 struct Process::Impl {
-    explicit Impl(fs::path executable, Mode process_mode, MonitorSink sink)
-        : path(std::move(executable)), mode(process_mode), monitor(std::move(sink)) {}
+    explicit Impl(fs::path executable, Mode process_mode)
+        : path(std::move(executable)), mode(process_mode) {}
     fs::path path;
     Mode mode;
-    MonitorSink monitor;
     Pipe from_engine = no_pipe;
     Pipe to_engine = no_pipe;
 #ifdef _WIN32
@@ -313,17 +311,6 @@ void Process::Impl::read_messages() {
             auto message = Json::parse(pending, nullptr, false);
             pending.clear();
             if (!message.is_object() || !message.contains("type") || !message["type"].is_string()) { invalid = true; break; }
-            if (message["type"] == "monitor_pcm") {
-                const auto session = message.find("session");
-                const auto pcm = message.find("pcm");
-                const auto rate = message.find("rate");
-                const auto frequency = rate == message.end() ? uint64_t(sample_rate) :
-                    rate->is_number_unsigned() ? rate->get<uint64_t>() : 0;
-                if (monitor && session != message.end() && session->is_number_unsigned() &&
-                    pcm != message.end() && pcm->is_string() && valid_monitor_rate(frequency))
-                    monitor(session->get<uint64_t>(), static_cast<uint32_t>(frequency), pcm->get_ref<const std::string&>());
-                continue;
-            }
             if (!enqueue_frame({std::move(message), received})) { invalid = true; break; }
         }
         if (invalid) { fail(true); return; }
@@ -365,8 +352,8 @@ void Process::Impl::write_messages() {
     }
 }
 
-Process::Process(fs::path executable, Mode mode, MonitorSink monitor)
-    : impl_(std::make_unique<Impl>(fs::absolute(executable), mode, std::move(monitor))) {}
+Process::Process(fs::path executable, Mode mode)
+    : impl_(std::make_unique<Impl>(fs::absolute(executable), mode)) {}
 Process::~Process() { stop(); }
 
 bool Process::start() {

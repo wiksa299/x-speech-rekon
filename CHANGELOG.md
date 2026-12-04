@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Remove live microphone monitoring. The guided microphone check can still replay the completed recording.
+- Let users click anywhere on an Activity card to toggle details, clarify the subscriber list, and show the ABI version in Diagnostics.
+- Simplify the guided microphone check by keeping playback errors visible and removing redundant messages about the recorded take.
 - Recover when an unload cannot enter the engine queue, and cancel clipboard work when the plugin closes.
 - Show GigaAM's GPU weight estimate when driver memory readings are unavailable, and round model sizes to whole MB.
 - Install verified downloads with an atomic no-replace rename where supported and check the English reference transcript when packaging Windows and macOS.
@@ -14,9 +17,6 @@
 - Remove Moonshine Small Streaming. Parakeet 110M is the lightweight English option, and Nemotron 3.5 Streaming provides early decoding.
 - Use upstream transcribe.cpp pointwise kernels for compact Fluid models and reduce work in the GigaAM beam decoder.
 - Use grey for secondary information and confirmations, amber for warnings and recovery notices, and red for failed actions.
-- Route live microphone monitoring through X-Plane. Prefer Radio when it uses a separate device and offer Main audio as an explicit choice.
-- Match the monitoring decode buffer to the selected FMOD mixer's block duration and rebuffer after capture gaps to prevent repeated short interruptions.
-- Play microphone monitoring at the capture sample rate and resample a separate copy for speech recognition.
 - Align the lexical bias and weight controls, inset scrollable tabs, and refine Activity cards and the subscribers menu.
 - Round all four corners of the scrollbar track in scrollable tabs and keep an eight-unit gap between the content and the visible track.
 - Treat a silent capture as a neutral result and keep it out of the incident log.
@@ -26,7 +26,7 @@
 - Reapply the bundled transcribe.cpp patches whenever a patch changes and verify the content of the English reference transcription in the real-model test.
 - Use macOS system fonts for Chinese, Japanese and Korean text.
 
-- Give Microphone its own tab with the guided input check, playback, monitoring and in-flight indicator settings.
+- Give Microphone its own tab with the guided input check, recording playback and in-flight indicator settings.
 - Align the model and engine selectors, and show setting help on the label.
 - Apply the shared interface spacing and checkbox sizes across settings, and distinguish pending requests from errors in Activity.
 - Use expandable activity cards with a transcript preview and separate recognition and timing details.

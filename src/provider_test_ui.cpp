@@ -26,7 +26,7 @@ void Provider::draw_tests() {
     if (ImGui::IsItemActivated() && !local_held_) start_test(TestSource::microphone);
     ImGui::EndDisabled();
 
-    ImGui::TextDisabled("%s", tr("microphone_level"));
+    ImGui::TextUnformatted(tr("microphone_level"));
     ImGui::ProgressBar(local_held_ ? test_level_ : 0.0f, {-1, 7}, "");
     ImGui::BeginDisabled(unavailable || broker_.busy() || wav_ticket_);
     if (ImGui::Button(ui_label("test_the_built_in_recording"), {-1, 0}))

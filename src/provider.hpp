@@ -2,7 +2,6 @@
 
 #include "activity.hpp"
 #include "engine_supervisor.hpp"
-#include "monitor_output.hpp"
 #include "preferences_writer.hpp"
 #include "window.hpp"
 
@@ -24,7 +23,6 @@ struct MicrophoneTest {
     uint32_t status = XSL_OK, capture_ms = 0, clipped = 0;
     float level = -120, peak = -120;
     std::optional<float> rms;
-    std::string device;
     bool capturing = false, ending = false, has_take = false;
     bool playing = false, playback_failed = false;
 };
@@ -72,7 +70,6 @@ public:
     int model_state() const { return static_cast<int>(broker_.model_state()); }
     bool ptt_busy() const { return broker_.busy(); }
     void request(int sender, XslRequest& command);
-    void audio_bank_unloading();
 
 private:
     enum class EngineMode { enabled, suspended, disabled };
@@ -93,7 +90,6 @@ private:
     float tick();
     void wake_flight_loop();
     bool receive_engine();
-    bool send_engine_command(const Json& command);
     void on_engine_event(const Json& message, Clock::time_point now);
     void on_inference_event(InferenceEvent event, const Json& message, Clock::time_point now);
     void on_file_event(const std::string& type, const Json& message, Clock::time_point now);
@@ -182,7 +178,6 @@ private:
     std::string folder_draft_;
     std::optional<std::string> folder_change_;
     PreferencesWriter writer_;
-    MonitorOutput monitor_;
     EngineSupervisor engine_;
     Broker broker_;
     Window window_;
@@ -194,6 +189,7 @@ private:
     int menu_index_ = 0, settings_item_ = 0;
     std::map<int, std::pair<std::string, std::string>> subscribers_;
     std::deque<Activity> history_;
+    uint64_t pressed_activity_session_ = 0;
     std::deque<Incident> incidents_;
     int xplane_version_ = 0, sdk_version_ = 0;
     EngineMode engine_mode_ = EngineMode::enabled;
@@ -226,7 +222,7 @@ private:
     float test_level_ = 0;
     MicrophoneTest microphone_test_;
     bool microphone_page_active_ = false;
-    Json last_monitoring_, engine_memory_, last_test_timings_;
+    Json engine_memory_, last_test_timings_;
     TestSource last_timed_test_source_ = TestSource::microphone;
     Clock::time_point next_memory_sample_{};
     bool model_error_ = false, boot_selection_ = true, shutting_down_ = false;

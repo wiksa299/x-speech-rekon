@@ -1,6 +1,7 @@
 #include "provider.hpp"
 #include "localization.hpp"
 
+#include <imgui_internal.h>
 #include <algorithm>
 
 namespace xsl {
@@ -51,13 +52,14 @@ void activity_time(const char* label, uint32_t milliseconds) {
 
 void Provider::draw_activity() {
     const char* heading = tr("recent_requests");
-    const auto subscribers_label = std::string(tr("subscribers")) +
-        " (" + std::to_string(subscribers_.size()) + ")";
+    const auto count = subscribers_.size();
+    const auto subscribers_label = std::string(tr("subscribers")) + " (" + std::to_string(count) + ")";
     const float room = ImGui::GetContentRegionAvail().x;
-    constexpr float arrow_half_width = 5.f, arrow_half_height = 3.f, arrow_gap = 8.f;
+    constexpr float arrow_scale = .70f, arrow_gap = 8.f;
+    const float font_size = ImGui::GetFontSize();
     const auto& style = ImGui::GetStyle();
     const float button_width = ImGui::CalcTextSize(subscribers_label.c_str()).x + 2 * style.FramePadding.x +
-        arrow_gap + 2 * arrow_half_width;
+        arrow_gap + font_size;
     const float button_x = ImGui::GetCursorPosX() + room - button_width;
     window_.section_heading(heading);
     if (ImGui::GetItemRectSize().x + button_width + style.ItemSpacing.x <= room) ImGui::SameLine(button_x);
@@ -67,22 +69,25 @@ void Provider::draw_activity() {
     if (ImGui::Button(button.c_str(), {button_width, 0.f})) ImGui::OpenPopup("subscriber-list");
     ImGui::PopStyleVar();
     const auto button_corner = ImGui::GetItemRectMax();
-    const float arrow_x = button_corner.x - style.FramePadding.x - arrow_half_width;
-    const float arrow_y = (ImGui::GetItemRectMin().y + button_corner.y) * .5f;
-    const float slope = ImGui::IsPopupOpen("subscriber-list") ? -arrow_half_height : arrow_half_height;
-    ImGui::GetWindowDrawList()->AddTriangleFilled({arrow_x - arrow_half_width, arrow_y - slope},
-        {arrow_x, arrow_y + slope}, {arrow_x + arrow_half_width, arrow_y - slope}, ImGui::GetColorU32(ImGuiCol_Text));
-    ImGui::SetNextWindowPos({button_corner.x, button_corner.y + 6}, ImGuiCond_Appearing, {1, 0});
-    ImGui::SetNextWindowSizeConstraints({std::min(222.f, room), 0}, {std::min(380.f, room), 295});
+    const ImVec2 arrow{button_corner.x - style.FramePadding.x - font_size,
+        (ImGui::GetItemRectMin().y + button_corner.y - font_size * arrow_scale) * .5f};
+    ImGui::RenderArrow(ImGui::GetWindowDrawList(), arrow, ImGui::GetColorU32(ImGuiCol_TextDisabled),
+        ImGui::IsPopupOpen("subscriber-list") ? ImGuiDir_Up : ImGuiDir_Down, arrow_scale);
+    ImGui::SetNextWindowPos({button_corner.x, button_corner.y + 6.f}, ImGuiCond_Appearing, {1.f, 0.f});
+    ImGui::SetNextWindowSizeConstraints({std::min(240.f, room), 0.f}, {std::min(360.f, room), 300.f});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {style.ItemSpacing.x, 7.f});
     if (ImGui::BeginPopup("subscriber-list")) {
-        if (subscribers_.empty()) {
-            ImGui::TextDisabled("%s", tr("no_subscribers"));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(1.f, std::min(328.f, room - 24.f)));
+        wrapped_text(TextTone::muted, tr(count ? "subscribers_help" : "no_subscribers"));
+        for (const auto& subscriber : subscribers_) {
+            ImGui::Separator();
+            const auto& name = subscriber.second.first;
+            ImGui::TextWrapped("%s", name.empty() ? subscriber.second.second.c_str() : name.c_str());
         }
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(1.f, std::min(344.f, room - 36)));
-        for (const auto& item : subscribers_) ImGui::TextUnformatted(item.second.first.c_str());
         ImGui::PopTextWrapPos();
         ImGui::EndPopup();
     }
+    ImGui::PopStyleVar();
     draw_recent_requests();
 }
 
@@ -91,6 +96,10 @@ void Provider::draw_recent_requests() {
     constexpr float card_gap = 8.f, preview_gap = 6.f, detail_gap = 12.f;
     const auto spacing = ImGui::GetStyle().ItemSpacing;
     const auto cell_padding = ImGui::GetStyle().CellPadding;
+    constexpr auto mouse_button = ImGuiMouseButton_Left;
+    const bool clicked = ImGui::IsMouseClicked(mouse_button);
+    const bool released = ImGui::IsMouseReleased(mouse_button);
+    if (clicked || (!released && !ImGui::IsMouseDown(mouse_button))) pressed_activity_session_ = 0;
     int slot = 0;
     for (auto& row : history_) {
         ImGui::PushID(slot++);
@@ -112,6 +121,7 @@ void Provider::draw_recent_requests() {
             const auto state_width = ImGui::CalcTextSize(state).x;
             const auto state_column = std::min(state_width + 2.f, ImGui::GetContentRegionAvail().x * .45f);
             bool open = false;
+            bool over_heading = false;
             ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {cell_padding.x, 0.f});
             if (ImGui::BeginTable("request-heading", 2, ImGuiTableFlags_NoPadOuterX)) {
                 ImGui::TableSetupColumn("source", ImGuiTableColumnFlags_WidthStretch);
@@ -125,6 +135,7 @@ void Provider::draw_recent_requests() {
                 if (!has_details) flags |= ImGuiTreeNodeFlags_Leaf;
                 ImGui::SetNextItemOpen(row.expanded, ImGuiCond_Always);
                 open = ImGui::TreeNodeEx("detail", flags, "%s", source) && has_details;
+                over_heading = ImGui::IsMouseHoveringRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), false);
                 if (has_details) row.expanded = open;
                 ImGui::PopStyleColor(2);
                 if (clipped) ImGui::SetItemTooltip("%s", source);
@@ -149,12 +160,20 @@ void Provider::draw_recent_requests() {
                 ImGui::SetCursorPosX(source_x);
                 transcript_preview(row.text);
             }
+            // The tree node handles its own clicks and keyboard activation.
+            if (has_details && (clicked || released) &&
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_NoPopupHierarchy)) {
+                if (clicked && !over_heading) pressed_activity_session_ = row.session;
+                if (released && pressed_activity_session_ && pressed_activity_session_ == row.session &&
+                    !ImGui::IsMouseDragPastThreshold(mouse_button)) row.expanded = !open;
+            }
         }
         ImGui::EndChild();
         if (&row != &history_.back())
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() - spacing.y + card_gap);
         ImGui::PopID();
     }
+    if (released) pressed_activity_session_ = 0;
 }
 
 void Provider::draw_request_details(const Activity& row) {

@@ -69,8 +69,7 @@ struct InferenceEvent {
 class Process {
 public:
     enum class Mode { engine, preferences, clipboard };
-    using MonitorSink = std::function<void(uint64_t, uint32_t, std::string_view)>;
-    explicit Process(fs::path executable, Mode mode = Mode::engine, MonitorSink monitor = {});
+    explicit Process(fs::path executable, Mode mode = Mode::engine);
     ~Process();
     Process(const Process&) = delete;
     Process& operator=(const Process&) = delete;
@@ -172,10 +171,6 @@ struct Settings {
     float vocabulary_weight = -1.0f;
     bool early = false;
     bool prepare_microphone = false;
-    bool sidetone = false;
-    bool monitor_radio = true;
-    bool low_latency_monitoring = false;
-    uint32_t monitor_gain_percent = XSL_DEFAULT_MONITOR_GAIN_PERCENT;
 
     bool lexical_bias_enabled() const {
         return profile.supports_vocabulary() && vocabulary_enabled &&
@@ -254,7 +249,7 @@ private:
         bool released = false;
     };
 
-    uint32_t begin(int client, std::string wav, Clock::time_point now, uint64_t& session, uint32_t monitor_gain_percent);
+    uint32_t begin(int client, std::string wav, Clock::time_point now, uint64_t& session);
     uint32_t release(int client, uint64_t session, Clock::time_point now);
     void finish(uint32_t status, uint32_t stage, Json result, Clock::time_point now);
     void configure(Clock::time_point now);

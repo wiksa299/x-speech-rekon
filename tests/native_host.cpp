@@ -19,7 +19,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -36,7 +35,6 @@ using namespace xsl;
 static_assert(XSL_ABI_VERSION == 1u);
 
 int locale_test_engine();
-void test_monitor_output();
 
 namespace {
 struct Plugin {
@@ -415,10 +413,6 @@ int main(int argc, char** argv) {
             check_scroll_page();
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--monitor-output") {
-            test_monitor_output();
-            return 0;
-        }
         if (argc == 2 && std::string_view(argv[1]) == "--resize-grips") {
             Window floating([] {}, 365, 400, {}, xplm_WindowDecorationSelfDecorated);
             floating.enable_resize_grips();
@@ -542,13 +536,8 @@ int main(int argc, char** argv) {
             });
             engine.close();
 
-            std::atomic<unsigned> monitor_frames{0};
-            std::atomic<unsigned> legacy_monitor_frames{0};
             const auto pressure = [&](const char* command) {
-                Process peer(helper, Process::Mode::engine, [&](uint64_t session, uint32_t rate, std::string_view pcm) {
-                    if (session == 1 && rate == 48000 && pcm == "4000") ++monitor_frames;
-                    if (session == 1 && rate == sample_rate && pcm == "4001") ++legacy_monitor_frames;
-                });
+                Process peer(helper);
                 require(peer.start() && peer.send({{"type", command}}), "start message pressure fixture");
                 until([&] { return peer.failed(); }); // The fixture closes its pipe after writing the result.
                 auto inbox = peer.drain();
@@ -556,8 +545,6 @@ int main(int argc, char** argv) {
                 return inbox.frames;
             };
             const auto mixed = pressure("fixture_telemetry_pressure");
-            require(monitor_frames == 200 && legacy_monitor_frames == 1,
-                    "monitor PCM preserves its rate, including the default for older helpers");
             std::vector<std::string> reliable;
             unsigned levels = 0, progress = 0;
             for (const auto& frame : mixed) {
@@ -853,7 +840,7 @@ int main(int argc, char** argv) {
                     dlclose(plugins[id].library);
                 }
                 const auto saved = Json::parse(std::ifstream(root / "x-speech-listen.json"));
-                require(saved.at("beam_width") == 3 && saved.at("sidetone") == true && saved.at("idle_minutes") == 19,
+                require(saved.at("beam_width") == 3 && !saved.contains("sidetone") && saved.at("idle_minutes") == 19,
                         "a malformed microphone preference leaves other settings intact");
                 return 0;
             }
@@ -916,6 +903,14 @@ int main(int argc, char** argv) {
             vertices = 0;
             draw(1);
             require(vertices > collapsed_card, "expanding the request draws recognition and timing details");
+            click(49, card_heading_y + 50);
+            vertices = 0;
+            draw(1);
+            require(vertices == collapsed_card, "clicking the request details collapses the card");
+            click(65, card_heading_y + 24);
+            vertices = 0;
+            draw(1);
+            require(vertices > collapsed_card, "clicking the collapsed transcript preview expands the card");
 
             const auto overflow = provider_request();
             require(overflow.status == XSL_OK, "PTT accepted before flooding Activity");
@@ -1066,7 +1061,7 @@ int main(int argc, char** argv) {
             if (report.find("MODEL_UNAVAILABLE") != std::string::npos) break;
             std::this_thread::sleep_for(10ms);
         } while (Clock::now() < copy_deadline);
-        require(report.find("X-Plane / SDK: 12440 / 440") != std::string::npos &&
+        require(report.find("X-Plane / SDK: 12440 / 440\nABI: 1\n") != std::string::npos &&
                 report.find("MODEL_UNAVAILABLE") != std::string::npos &&
                 report.find(root.string()) == std::string::npos, "copied diagnostics contain only technical data");
         require(wait_for_copy_feedback(muted), "copy success renders in muted grey");

@@ -95,40 +95,32 @@ std::vector<Provider::DisplayField> Provider::diagnostic_fields() const {
     else if (fallback)
         actual += tr("cpu_fallback_suffix");
 
-    std::string monitoring = missing;
-    auto monitoring_tone = TextTone::normal;
-    if (last_monitoring_.is_object()) {
-        const auto mode = last_monitoring_.at("mode").get<std::string>();
-        if (mode == "capture_only") {
-            monitoring = tr("capture_only_monitoring_unavailable");
-            monitoring_tone = TextTone::warning;
-        } else {
-            const auto route = last_monitoring_.at("route").get<std::string>();
-            monitoring = std::string(tr(("monitoring_output_" + route).c_str())) + " · " + tr(mode.c_str());
-        }
-    }
     const auto microphone = microphone_label();
     std::vector<DisplayField> fields = {
         {"X-Speech Listen", XSL_VERSION},
         {"X-Plane / SDK", std::to_string(xplane_version_) + " / " + std::to_string(sdk_version_)},
+        {"ABI", std::to_string(XSL_ABI_VERSION)},
         {tr("engine"), engine_state_label()},
         {tr("engine_version"),
          engine_version_.empty() ? missing : "transcribe.cpp " + engine_version_},
+    };
+    if (broker_.service_ready() && preferences_settings_.compute == "cpu")
+        fields.push_back({tr("cpu_threads"), std::to_string(broker_.settings().cpu_threads)});
+    const auto memory = engine_memory_fields();
+    fields.insert(fields.end(), memory.begin(), memory.end());
+    fields.insert(fields.end(), {
         {tr("model"),
          broker_.model_state() == XSL_MODEL_READY ? std::string(model_label(profile.id)) + " · " + profile.quant : missing},
         {tr("model_state"), model_state},
         {tr("selected_microphone"), microphone.value_or(tr("selected_microphone_missing")),
             microphone ? TextTone::normal : TextTone::warning},
-        {tr("last_microphone_monitoring"), std::move(monitoring), monitoring_tone},
         {tr("requested_compute"), compute_label(preferences_settings_.compute)},
         {tr("effective_compute"), std::move(actual), fallback ? TextTone::warning : TextTone::normal},
-    };
+    });
     const auto storage = writer_.status();
     fields.push_back({tr("settings_storage"), storage.pending() ? tr("settings_saving") :
         storage.failed() ? tr("write_failed_retrying") : "OK",
         storage.pending() ? TextTone::muted : storage.failed() ? TextTone::warning : TextTone::normal});
-    if (broker_.service_ready() && preferences_settings_.compute == "cpu")
-        fields.insert(fields.begin() + 4, {tr("cpu_threads"), std::to_string(broker_.settings().cpu_threads)});
     if (broker_.preload_deferred())
         fields.push_back({tr("engine_recovery"), tr("preload_deferred_after_timeout"), TextTone::warning});
     if (last_capture_) {
@@ -138,8 +130,6 @@ std::vector<Provider::DisplayField> Provider::diagnostic_fields() const {
         if (const auto confirmation = last_capture_->confirmation_ms())
             fields.push_back({tr("capture_confirmation"), milliseconds(*confirmation)});
     }
-    const auto memory = engine_memory_fields();
-    fields.insert(fields.begin() + 4, memory.begin(), memory.end());
     return fields;
 }
 

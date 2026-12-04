@@ -106,11 +106,6 @@ void Provider::load_preferences() {
     preferences_settings_.vocabulary_enabled = preference(saved, "vocabulary_enabled", true);
     preferences_settings_.vocabulary_weight = std::clamp(preference(saved, "vocabulary_weight", -1.0f), -1.0f, 4.0f);
     preferences_settings_.prepare_microphone = preference(saved, "prepare_microphone", false);
-    preferences_settings_.sidetone = preference(saved, "sidetone", false);
-    preferences_settings_.monitor_radio = preference(saved, "monitor_radio", true);
-    preferences_settings_.low_latency_monitoring = preference(saved, "low_latency_monitoring", false);
-    preferences_settings_.monitor_gain_percent = std::clamp(preference(saved, "monitor_gain_percent", int(XSL_DEFAULT_MONITOR_GAIN_PERCENT)),
-                                            0, int(XSL_MAX_MONITOR_GAIN_PERCENT));
     show_micro_indicator_ = preference(saved, "show_micro_indicator", false);
     show_micro_requester_ = preference(saved, "show_micro_requester", false);
     micro_opacity_ = std::clamp(preference(saved, "micro_opacity", 65), 0, 100);
@@ -157,8 +152,6 @@ void Provider::save_preferences() {
         {"early", settings.early}, {"beam_width", settings.beam_width},
         {"vocabulary_enabled", settings.vocabulary_enabled},
         {"vocabulary_weight", settings.vocabulary_weight}, {"prepare_microphone", settings.prepare_microphone},
-        {"sidetone", settings.sidetone}, {"monitor_radio", settings.monitor_radio},
-        {"low_latency_monitoring", settings.low_latency_monitoring}, {"monitor_gain_percent", settings.monitor_gain_percent},
         {"load", int(settings.load)},
         {"unload", int(settings.unload)}, {"idle_minutes", settings.idle_minutes},
         {"show_micro_indicator", show_micro_indicator_}, {"show_micro_requester", show_micro_requester_},

@@ -46,7 +46,6 @@ void Provider::on_inference_event(InferenceEvent event, const Json& message, Clo
         next_memory_sample_ = {};
     }
     const auto session = event.id;
-    if (event.kind == Kind::result) monitor_.stop(session);
     const bool level_event = event.kind == Kind::level || event.kind == Kind::capture;
     if (session == test_session_ && level_event)
         test_level_ = message.value("level", 0.0f);
@@ -55,7 +54,6 @@ void Provider::on_inference_event(InferenceEvent event, const Json& message, Clo
         microphone_test_.level = 20.0f * std::log10(level);
         microphone_test_.peak = std::max(microphone_test_.peak, microphone_test_.level);
         microphone_test_.capture_ms = message.at("capture_ms").get<uint32_t>();
-        if (event.kind == Kind::capture) microphone_test_.device = message.value("microphone", "");
     }
     const auto client = broker_.active_client(session);
     if (event.kind == Kind::result && event.code == XSL_OK && client) {

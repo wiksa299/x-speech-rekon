@@ -20,8 +20,6 @@ extern "C" {
 #define XSL_MAX_VOCABULARY_BYTES 16384u
 #define XSL_MAX_TEXT_BYTES 8192u
 #define XSL_MAX_CANDIDATES 4u
-#define XSL_DEFAULT_MONITOR_GAIN_PERCENT 10u
-#define XSL_MAX_MONITOR_GAIN_PERCENT 100u
 
 enum XslOperation {
     XSL_SUBSCRIBE = 1,
@@ -108,16 +106,6 @@ typedef struct XslRequest {
     char model_id[64];
     char quantization[16];
 } XslRequest;
-
-/* Optional PTT_BEGIN payload. Pass &request with request.struct_size set to
- * sizeof(XslPttBeginRequest). The provider's monitoring preference must be enabled.
- * The value overrides the provider's monitoring volume for this session only.
- * It affects playback only. Zero mutes monitoring. The base XslRequest uses
- * the provider's configured volume. */
-typedef struct XslPttBeginRequest {
-    XslRequest request;
-    uint32_t monitor_gain_percent;
-} XslPttBeginRequest;
 
 /* Callback-scoped event. Check version and XSL_EVENT_BASE_SIZE before
  * reading the base event. Copy anything needed after the callback returns.

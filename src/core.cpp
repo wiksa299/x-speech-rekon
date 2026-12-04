@@ -174,13 +174,7 @@ void Broker::request(int sender, XslRequest& out, Clock::time_point now) {
     }
     case XSL_PTT_BEGIN: {
         out.session = 0;
-        const auto monitor_gain = out.struct_size >= sizeof(XslPttBeginRequest) ?
-            reinterpret_cast<const XslPttBeginRequest&>(out).monitor_gain_percent : settings_.monitor_gain_percent;
-        if (monitor_gain > XSL_MAX_MONITOR_GAIN_PERCENT) {
-            out.status = XSL_BAD_REQUEST;
-            return;
-        }
-        out.status = begin(sender, {}, now, out.session, monitor_gain);
+        out.status = begin(sender, {}, now, out.session);
         return;
     }
     case XSL_PTT_END:
@@ -198,15 +192,13 @@ void Broker::request(int sender, XslRequest& out, Clock::time_point now) {
     }
 }
 
-uint32_t Broker::begin(int client, std::string wav, Clock::time_point now, uint64_t& session,
-                       uint32_t monitor_gain_percent) {
+uint32_t Broker::begin(int client, std::string wav, Clock::time_point now, uint64_t& session) {
     if (active_) return XSL_BUSY;
     if (engine_unavailable_ != XSL_ENGINE_RESTARTING) return engine_unavailable_;
     if (!settings_.profile.available() || model_state_ == XSL_MODEL_MISSING) return XSL_MODEL_UNAVAILABLE;
     if (!service_ready()) return XSL_ENGINE_RESTARTING;
     const auto id = ++next_session_;
     const bool sample = !wav.empty();
-    const bool monitoring = !sample && settings_.sidetone && monitor_gain_percent != 0;
     const auto& profile = settings_.profile;
     std::string language;
     if (profile.parakeet_v2() || profile.id == parakeet_110m_id) language = "en";
@@ -214,9 +206,6 @@ uint32_t Broker::begin(int client, std::string wav, Clock::time_point now, uint6
     Json request = {
         {"type", "begin"}, {"session", id}, {"generation", generation_},
         {"wav", std::move(wav)}, {"microphone", settings_.microphone},
-        {"stream_monitor", monitoring}, {"low_latency_monitoring", monitoring && settings_.low_latency_monitoring},
-        {"native_capture", !sample && settings_.sidetone},
-        {"monitor_gain_percent", monitor_gain_percent},
         {"diagnostic_timings", client == local_client},
         {"cpu_threads", settings_.cpu_threads},
         {"reduce_cpu_memory", settings_.reduce_cpu_memory && profile.supports_reduced_cpu_memory()},
@@ -250,7 +239,7 @@ uint32_t Broker::release(int client, uint64_t session, Clock::time_point now) {
 
 uint32_t Broker::begin_local(std::string wav, Clock::time_point now, uint64_t& session) {
     tick(now);
-    return begin(local_client, std::move(wav), now, session, settings_.monitor_gain_percent);
+    return begin(local_client, std::move(wav), now, session);
 }
 
 uint32_t Broker::end_local(uint64_t session, Clock::time_point now) {
@@ -269,7 +258,7 @@ uint32_t Broker::begin_microphone_test(Clock::time_point now, uint64_t& session)
     if (!service_ready()) return service_status();
     const auto id = ++next_session_;
     if (!send_({{"type", "begin"}, {"session", id}, {"microphone_test", true},
-                {"microphone", settings_.microphone}, {"native_capture", settings_.sidetone}}))
+                {"microphone", settings_.microphone}}))
         return XSL_ENGINE_RESTARTING;
     session = id;
     active_ = Session{microphone_client, id, now, now + 2s, {}};
@@ -493,7 +482,7 @@ void Broker::set_settings(Settings settings, Clock::time_point now, bool reident
         return;
     }
     const bool audio_changed = settings.prepare_microphone != settings_.prepare_microphone ||
-        settings.microphone != settings_.microphone || settings.sidetone != settings_.sidetone;
+        settings.microphone != settings_.microphone;
     const bool model_changed = settings_.profile.id != settings.profile.id || settings_.profile.path != settings.profile.path ||
         settings_.profile.sha256 != settings.profile.sha256 || settings_.compute != settings.compute ||
         settings_.load != settings.load;
@@ -518,7 +507,7 @@ void Broker::set_settings(Settings settings, Clock::time_point now, bool reident
 
 void Broker::configure_audio(Clock::time_point now) {
     if (send_({{"type", "prepare_audio"}, {"enabled", settings_.prepare_microphone},
-               {"microphone", settings_.microphone}, {"native_capture", settings_.sidetone}}))
+               {"microphone", settings_.microphone}}))
         audio_retry_.reset();
     else audio_retry_ = now + 100ms;
 }

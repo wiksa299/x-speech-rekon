@@ -154,10 +154,7 @@ void Provider::draw_microphone_page() {
         ImGui::BeginDisabled(!broker_.ready());
         if (ImGui::Button(refresh)) engine_.send({{"type", "microphones"}});
         ImGui::EndDisabled();
-        if (!microphone_test_.device.empty()) {
-            const auto text = std::string(tr("captured_from")) + " · " + microphone_test_.device;
-            wrapped_text(TextTone::muted, text.c_str());
-        } else if (preferences_settings_.microphone.empty()) {
+        if (preferences_settings_.microphone.empty()) {
             const auto device = std::find_if(microphones_.begin(), microphones_.end(),
                 [](const Json& item) { return item.value("default", false); });
             if (device != microphones_.end()) {
@@ -176,58 +173,6 @@ void Provider::draw_microphone_page() {
     if (ImGui::BeginChild("mic-levels", {}, settings_panel_flags)) draw_microphone_levels();
     ImGui::EndChild();
 
-    if (ImGui::BeginChild("monitoring-settings", {}, settings_panel_flags)) {
-        window_.section_heading(tr("monitoring"));
-        ImGui::BeginDisabled(broker_.busy());
-        changed = settings_checkbox("enable_monitoring", &preferences_settings_.sidetone, "monitoring_tooltip");
-        if (preferences_settings_.sidetone) {
-            const auto outputs = monitor_.outputs();
-            settings_label("monitoring_output");
-            if (outputs == AudioOutputs::separate) {
-                const char* routes[] = {tr("monitoring_output_radio"), tr("monitoring_output_main")};
-                int route = preferences_settings_.monitor_radio ? 0 : 1;
-                ImGui::SetNextItemWidth(-1);
-                if (ImGui::Combo("##monitoring-output", &route, routes, IM_ARRAYSIZE(routes))) {
-                    preferences_settings_.monitor_radio = route == 0;
-                    changed = true;
-                }
-            } else {
-                const bool shared = outputs == AudioOutputs::shared;
-                wrapped_text(shared ? TextTone::muted : TextTone::warning,
-                    tr(shared ? "monitoring_output_shared" : "unavailable"));
-            }
-            const char* modes[] = {tr("standard"), tr("low_latency")};
-            int mode = preferences_settings_.low_latency_monitoring ? 1 : 0;
-            int gain = static_cast<int>(preferences_settings_.monitor_gain_percent);
-            const bool paired = begin_paired_fields("monitoring-controls");
-            if (paired) {
-                ImGui::TableNextColumn();
-                settings_label("monitoring_mode");
-                ImGui::TableNextColumn();
-                settings_label("monitoring_volume");
-                ImGui::TableNextColumn();
-            } else {
-                settings_label("monitoring_mode");
-            }
-            ImGui::SetNextItemWidth(-1);
-            if (ImGui::Combo("##monitoring-mode", &mode, modes, IM_ARRAYSIZE(modes))) {
-                preferences_settings_.low_latency_monitoring = mode == 1;
-                changed = true;
-            }
-            if (paired) ImGui::TableNextColumn();
-            else settings_label("monitoring_volume");
-            ImGui::SetNextItemWidth(-1);
-            if (ImGui::SliderInt("##monitoring-volume", &gain, 0, XSL_MAX_MONITOR_GAIN_PERCENT, "%d%%",
-                                 ImGuiSliderFlags_AlwaysClamp)) {
-                preferences_settings_.monitor_gain_percent = static_cast<uint32_t>(gain);
-                changed = true;
-            }
-            if (paired) end_paired_fields();
-        }
-        ImGui::EndDisabled();
-        if (changed) commit_settings();
-    }
-    ImGui::EndChild();
     if (ImGui::BeginChild("micro-indicator-settings", {}, settings_panel_flags)) draw_micro_settings();
     ImGui::EndChild();
 }
@@ -360,9 +305,8 @@ void Provider::draw_microphone_levels() {
             take.playback_failed = !sent;
         }
         ImGui::EndDisabled();
-        if (take.playback_failed || take.has_take)
-            wrapped_text(take.playback_failed ? TextTone::error : TextTone::muted,
-                tr(take.playback_failed ? "audio_output_unavailable" : "recording_retention"));
+        if (take.playback_failed)
+            wrapped_text(TextTone::error, tr("audio_output_unavailable"));
     }
 }
 

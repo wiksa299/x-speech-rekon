@@ -55,7 +55,8 @@ $catalog = Join-Path $plugin 'catalog.json'
 $entries = @(Get-Content -LiteralPath $catalog -Raw | ConvertFrom-Json | ForEach-Object { $_ })
 $defaultByModel = @{}
 foreach ($family in ($entries | Group-Object -Property id)) {
-    $preferred = $family.Group | Where-Object quant -eq 'Q6_K' | Select-Object -First 1
+    $preferred = $family.Group | Where-Object { $_.PSObject.Properties['preferred'] -and $_.preferred } | Select-Object -First 1
+    if (!$preferred) { $preferred = $family.Group | Where-Object quant -eq 'Q6_K' | Select-Object -First 1 }
     if (!$preferred) { $preferred = $family.Group | Where-Object quant -eq 'Q8_0' | Select-Object -First 1 }
     if (!$preferred) { $preferred = $family.Group | Select-Object -First 1 }
     $defaultByModel[$family.Name] = "$($preferred.id)/$($preferred.quant)"
@@ -98,13 +99,16 @@ foreach ($profile in $profiles) {
 }
 $parakeet = $defaultByModel['parakeet-tdt-0.6b-v3']
 $nemotron = $defaultByModel['nemotron-3.5-asr-streaming-0.6b']
+$gigaam = $defaultByModel['gigaam-multilingual-v2-e2e-rnnt']
 foreach ($locale in 'fr','es') {
-    Write-Host "Testing Parakeet and Nemotron with the $locale recording"
+    Write-Host "Testing Parakeet, GigaAM and Nemotron with the $locale recording"
     $wav = Join-Path $plugin "test-$locale.wav"
-    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --profile $parakeet
+    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --expect-reference --reference-language $locale --profile $parakeet
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --expect-reference --reference-language $locale --profile $gigaam --language $locale
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     $recognitionLocale = @{ fr = 'fr-FR'; es = 'es-ES' }[$locale]
-    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --profile $nemotron --language $recognitionLocale
+    & $verifier --engine $engine --catalog $catalog --models $models --wav $wav --expect-reference --reference-language $locale --profile $nemotron --language $recognitionLocale
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 

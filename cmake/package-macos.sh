@@ -34,7 +34,8 @@ cmake "-DPLUGIN_DIR=$plugin" -P "$(dirname "$0")/check-locales.cmake"
 
 # Hosted macOS VMs validate the package and CPU path. Metal inference needs a physical Mac.
 mkdir "$temporary/models"
-for profile in nemotron-3.5-asr-streaming-0.6b/Q6_K parakeet-tdt_ctc-110m/Q6_K gigaam-v4-e2e-rnnt/Q6_K; do
+for profile in nemotron-3.5-asr-streaming-0.6b/Q6_K parakeet-tdt_ctc-110m/Q6_K gigaam-v4-e2e-rnnt/Q6_K \
+    parakeet-ultra/Q6_K gigaam-multilingual-v2-e2e-rnnt/Q6_K granite-speech-5.0-470m-turboctc-multilingual/Q8_0; do
     set --
     if [ "$profile" = gigaam-v4-e2e-rnnt/Q6_K ]; then
         set -- --beam 3 --expect-ranked

@@ -68,7 +68,12 @@ struct InferenceEvent {
 
 class Process {
 public:
-    enum class Mode { engine, preferences, clipboard };
+    enum class Mode {
+        engine, preferences,
+#ifdef _WIN32
+        clipboard,
+#endif
+    };
     explicit Process(fs::path executable, Mode mode = Mode::engine);
     ~Process();
     Process(const Process&) = delete;
@@ -88,12 +93,31 @@ private:
 inline constexpr char parakeet_v2_id[] = "parakeet-tdt-0.6b-v2";
 inline constexpr char parakeet_v3_id[] = "parakeet-tdt-0.6b-v3";
 inline constexpr char parakeet_110m_id[] = "parakeet-tdt_ctc-110m";
+inline constexpr char parakeet_ultra_id[] = "parakeet-ultra";
 inline constexpr char gigaam_v4_id[] = "gigaam-v4-e2e-rnnt";
+inline constexpr char gigaam_multilingual_v2_id[] = "gigaam-multilingual-v2-e2e-rnnt";
+inline constexpr char granite_multilingual_id[] = "granite-speech-5.0-470m-turboctc-multilingual";
 inline constexpr char nemotron_id[] = "nemotron-3.5-asr-streaming-0.6b";
 inline constexpr char fluid_mini_id[] = "fluid-speech-mini";
 inline constexpr char fluid_pro_id[] = "fluid-speech-pro";
+inline constexpr int nemotron_frame_ms = 80;
+inline constexpr unsigned nemotron_context_count = 32;
+inline constexpr uint32_t nemotron_catalog_contexts = (1u << 0) | (1u << 3) | (1u << 6) | (1u << 13);
+inline constexpr int gigaam_contexts_ms[] = {160, 320, 640};
+inline constexpr int gigaam_default_context_ms = 320;
 
-enum class VocabularyBias { unsupported, fixed_weight, adjustable_weight };
+inline bool gigaam_supports_context(int ms) {
+    for (const int context : gigaam_contexts_ms) if (context == ms) return true;
+    return false;
+}
+
+inline bool nemotron_supports_chunk(int ms, uint32_t mask) {
+    if (ms <= 0 || ms % nemotron_frame_ms != 0) return false;
+    const auto index = static_cast<unsigned>(ms / nemotron_frame_ms - 1);
+    return index < nemotron_context_count && (mask & (uint32_t{1} << index));
+}
+
+enum class VocabularyBias { unsupported, adjustable_weight };
 
 struct ModelInfo {
     const char* id;
@@ -108,8 +132,11 @@ inline constexpr ModelInfo model_options[] = {
     {parakeet_v3_id, "Parakeet v3", "model_description_parakeet_v3", true, VocabularyBias::adjustable_weight, false, false},
     {parakeet_v2_id, "Parakeet v2", "model_description_parakeet_v2", true, VocabularyBias::adjustable_weight, false, true},
     {parakeet_110m_id, "Parakeet 110M", "model_description_parakeet_110m", true, VocabularyBias::adjustable_weight, false, true},
-    {gigaam_v4_id, "GigaAM v4", "model_description_gigaam_v4", true, VocabularyBias::adjustable_weight, false, false},
-    {nemotron_id, "Nemotron 3.5 Streaming", "model_description_nemotron", false, VocabularyBias::fixed_weight, true, false},
+    {parakeet_ultra_id, "Parakeet Ultra", "model_description_parakeet_ultra", false, VocabularyBias::adjustable_weight, false, false},
+    {gigaam_v4_id, "GigaAM v4", "model_description_gigaam_v4", true, VocabularyBias::adjustable_weight, true, false},
+    {gigaam_multilingual_v2_id, "GigaAM Multilingual v2", "model_description_gigaam_multilingual_v2", false, VocabularyBias::adjustable_weight, true, false},
+    {granite_multilingual_id, "Granite Speech 5.0 TurboCTC 470M", "model_description_granite_multilingual", false, VocabularyBias::adjustable_weight, false, false},
+    {nemotron_id, "Nemotron 3.5 Streaming", "model_description_nemotron", false, VocabularyBias::adjustable_weight, true, false},
     {fluid_mini_id, "Fluid Speech Mini", "model_description_fluid_mini", true, VocabularyBias::adjustable_weight, false, true},
     {fluid_pro_id, "Fluid Speech Pro", "model_description_fluid_pro", true, VocabularyBias::adjustable_weight, false, false},
 };
@@ -133,6 +160,7 @@ struct Profile {
     std::string sha256;
     bool parakeet_v2() const { return id == parakeet_v2_id; }
     bool nemotron() const { return id == nemotron_id; }
+    bool gigaam_multilingual_v2() const { return id == gigaam_multilingual_v2_id; }
     bool supports_reduced_cpu_memory() const {
         return id == parakeet_v2_id || id == parakeet_v3_id || id == parakeet_110m_id || nemotron();
     }
@@ -144,9 +172,9 @@ struct Profile {
     }
     bool supported() const { return info() != nullptr; }
     bool english_only() const { const auto* model = info(); return model && model->english_only; }
-    bool supports_vocabulary(bool early = false) const {
+    bool supports_vocabulary() const {
         const auto* model = info();
-        return model && model->vocabulary_bias != VocabularyBias::unsupported && !(early && model->streaming);
+        return model && model->vocabulary_bias != VocabularyBias::unsupported;
     }
     bool streaming() const { const auto* model = info(); return model && model->streaming; }
     const ModelInfo* info() const { return find_model_info(id); }
@@ -161,6 +189,8 @@ struct Settings {
     std::string microphone;
     std::string compute = "cpu";
     std::string language = "auto";
+    std::string gigaam_language = "auto";
+    std::map<std::string, int> stream_profiles_ms;
     LoadPolicy load = LoadPolicy::on_use;
     UnloadPolicy unload = UnloadPolicy::after_idle;
     int idle_minutes = 5;
@@ -170,6 +200,7 @@ struct Settings {
     bool vocabulary_enabled = true;
     float vocabulary_weight = -1.0f;
     bool early = false;
+    bool gigaam_prefer_english = false;
     bool prepare_microphone = false;
 
     bool lexical_bias_enabled() const {
@@ -232,6 +263,7 @@ public:
     const std::string& actual_compute() const { return actual_compute_; }
     bool cpu_fallback() const { return cpu_fallback_; }
     uint64_t gpu_weight_bytes() const { return gpu_weight_bytes_; }
+    std::optional<uint32_t> nemotron_chunk_mask() const { return nemotron_chunk_mask_; }
     const Settings& settings() const { return settings_; }
     const Profile& requested_profile() const { return pending_ ? pending_->profile : settings_.profile; }
     uint64_t subscription(int client) const;
@@ -283,6 +315,7 @@ private:
     bool cpu_fallback_ = false;
     bool reduced_cpu_memory_ = false;
     uint64_t gpu_weight_bytes_ = 0;
+    std::optional<uint32_t> nemotron_chunk_mask_;
     bool ready_ = false;
     Configuration configuration_ = Configuration::awaiting_state;
     bool preload_deferred_ = false, rollback_allowed_ = true;

@@ -108,7 +108,7 @@ bool Broker::restart_due(Clock::time_point now) const {
 void Broker::status(XslRequest& out) const {
     out.model_state = model_state_;
     out.service_status = service_status();
-    out.supports_vocabulary = settings_.lexical_bias_enabled() && settings_.profile.supports_vocabulary(settings_.early);
+    out.supports_vocabulary = settings_.lexical_bias_enabled();
     std::memset(out.model_id, 0, sizeof(out.model_id));
     std::memset(out.quantization, 0, sizeof(out.quantization));
     settings_.profile.id.copy(out.model_id, sizeof(out.model_id) - 1);
@@ -200,22 +200,33 @@ uint32_t Broker::begin(int client, std::string wav, Clock::time_point now, uint6
     const auto id = ++next_session_;
     const bool sample = !wav.empty();
     const auto& profile = settings_.profile;
+    const bool early = settings_.early && profile.streaming();
     std::string language;
     if (profile.parakeet_v2() || profile.id == parakeet_110m_id) language = "en";
     else if (profile.nemotron()) language = settings_.language;
+    else if (profile.gigaam_multilingual_v2()) language = settings_.gigaam_language;
+    int stream_ms = 0;
+    if (early) {
+        const auto saved = settings_.stream_profiles_ms.find(profile.id);
+        if (saved != settings_.stream_profiles_ms.end()) stream_ms = saved->second;
+    }
     Json request = {
         {"type", "begin"}, {"session", id}, {"generation", generation_},
         {"wav", std::move(wav)}, {"microphone", settings_.microphone},
         {"diagnostic_timings", client == local_client},
         {"cpu_threads", settings_.cpu_threads},
         {"reduce_cpu_memory", settings_.reduce_cpu_memory && profile.supports_reduced_cpu_memory()},
-        {"early", settings_.early && profile.streaming()},
-        {"beam_width", profile.supports_beam() ? settings_.beam_width : 1},
+        {"early", early},
+        {"stream_ms", stream_ms},
+        {"prefer_english", settings_.gigaam_prefer_english && profile.id == gigaam_v4_id},
+        {"beam_width", !early && profile.supports_beam() ? settings_.beam_width : 1},
         {"vocabulary_weight", profile.supports_vocabulary_weight() ? settings_.vocabulary_weight : -1.0f},
         {"language", std::move(language)},
-        {"terms", client == local_client || !settings_.lexical_bias_enabled() ?
-            std::vector<std::string>{} : subscribers_.at(client).terms}
+        {"terms", Json::array()}
     };
+    if (client != local_client && settings_.lexical_bias_enabled()) {
+        request["terms"] = subscribers_.at(client).terms;
+    }
     if (!send_(request)) return XSL_ENGINE_RESTARTING;
     session = id;
     const auto limit = model_state_ == XSL_MODEL_READY ? 10s : 20s;
@@ -373,6 +384,8 @@ void Broker::accept(InferenceEvent event, const Json& payload, Clock::time_point
         model_state_ = state;
         gpu_weight_bytes_ = state == XSL_MODEL_READY ? payload.value("gpu_weight_bytes", uint64_t(0)) : 0;
         if (model_state_ == XSL_MODEL_READY) {
+            if (payload.contains("nemotron_chunk_mask"))
+                nemotron_chunk_mask_ = payload.value("nemotron_chunk_mask", uint32_t{0});
             actual_compute_ = payload.value("compute", "");
             cpu_fallback_ = payload.value("cpu_fallback", false);
             reduced_cpu_memory_ = payload.value("reduced_cpu_memory", false);
@@ -446,6 +459,7 @@ void Broker::configure(Clock::time_point now) {
     configuration_ = Configuration::awaiting_state;
     configure_deadline_ = now + 20s;
     gpu_weight_bytes_ = 0;
+    nemotron_chunk_mask_.reset();
     actual_compute_.clear();
     cpu_fallback_ = false;
     reduced_cpu_memory_ = false;
@@ -524,6 +538,7 @@ void Broker::engine_lost(Clock::time_point now, uint32_t unavailable) {
     ready_ = false;
     engine_unavailable_ = unavailable;
     gpu_weight_bytes_ = 0;
+    nemotron_chunk_mask_.reset();
     actual_compute_.clear();
     cpu_fallback_ = false;
     reduced_cpu_memory_ = false;

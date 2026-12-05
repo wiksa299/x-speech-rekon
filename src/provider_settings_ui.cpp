@@ -4,6 +4,7 @@
 #include <XPLMUtilities.h>
 #include <algorithm>
 #include <cstdio>
+#include <iterator>
 
 namespace xsl {
 
@@ -32,6 +33,15 @@ bool next_action_button(const char* label) {
     const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right) ImGui::SameLine();
     return ImGui::Button(label);
+}
+
+bool blue_tree_node(const char* key, ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_None) {
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Text, blue_text);
+    const bool open = ImGui::TreeNodeEx(ui_label(key), flags);
+    ImGui::PopStyleColor(3);
+    return open;
 }
 
 } // namespace
@@ -275,32 +285,16 @@ bool Provider::draw_models() {
     }
     if (paired) end_paired_fields();
     ImGui::EndDisabled();
-    if (const auto* model = find_model_info(selected_id_)) {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        const auto* artifact = selected_entry();
-        const auto measured_ram = artifact ? artifact->find("peak_cpu_ram_mib") : Json::const_iterator{};
-        if (artifact && measured_ram != artifact->end() && measured_ram->is_number_unsigned() && *measured_ram > 0) {
-            const auto peak = measured_ram->get<uint64_t>();
-            const char* level = peak < 600 ? "model_ram_light" : peak < 1000 ? "model_ram_medium" : "model_ram_heavy";
-            ImGui::TextUnformatted(tr(level));
-            setting_tooltip("model_ram_tooltip");
-            ImGui::SameLine(0, 4.f);
-            ImGui::TextWrapped("· %s", tr(model->description_key));
-        } else {
-            ImGui::TextWrapped("%s", tr(model->description_key));
-        }
-        ImGui::PopStyleColor();
-    }
     const auto* artifact = selected_entry();
-    const auto installed = candidate_path(false);
-    const auto candidate = installed.empty() ? candidate_path() : installed;
-    if (artifact) {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%.0f %s · %s", artifact->at("bytes").get<double>() / 1000000.0,
-            tr("mb"),
-            installed.empty() ? tr("not_installed") :
-                                tr("found_locally"));
-        ImGui::PopStyleColor();
+    const auto [installed, previous] = candidate_paths();
+    const auto& candidate = installed.empty() ? previous : installed;
+    if (const auto* model = find_model_info(selected_id_))
+        draw_model_details(*model, artifact, !installed.empty());
+    if (artifact && !previous.empty()) {
+        char size[32];
+        std::snprintf(size, sizeof(size), "%.0f", artifact->at("previous").at("bytes").get<double>() / 1000000.0);
+        const auto note = std::string(size) + " " + tr("mb") + " · " + tr("previous_model_found_locally");
+        wrapped_text(TextTone::muted, note.c_str());
     }
     const auto& active = broker_.settings().profile;
     const bool repair = (broker_.model_state() == XSL_MODEL_MISSING || broker_.preload_deferred()) &&
@@ -308,7 +302,7 @@ bool Provider::draw_models() {
     const bool selection_changed = selected_id_ != active.id || selected_quant_ != active.quant ||
         (!candidate.empty() && candidate != active.path) || repair;
     if (selection_changed) {
-        ImGui::BeginDisabled(!broker_.ready() || engine_controls_busy() || candidate.empty());
+        ImGui::BeginDisabled(!broker_.ready() || engine_controls_busy() || candidate.empty() || models_folder_unavailable_);
         ImGui::PushStyleColor(ImGuiCol_Button, primary_button);
         if (ImGui::Button(ui_label("use_this_model"))) identify(candidate, repair || model_error_);
         ImGui::PopStyleColor();
@@ -316,7 +310,7 @@ bool Provider::draw_models() {
     }
     if (artifact && installed.empty() && !scan_ticket_) {
         if (selection_changed) ImGui::SameLine();
-        ImGui::BeginDisabled(!broker_.ready() || download_ticket_ || browse_ticket_ || folder_change_);
+        ImGui::BeginDisabled(!broker_.ready() || download_ticket_ || browse_ticket_ || folder_change_ || models_folder_unavailable_);
         if (ImGui::Button(ui_label("download"))) {
             if (file_request(download_ticket_, {{"type", "download"}, {"path", folder_.u8string()}, {"entry", *artifact}},
                              download_inactivity_limit)) {
@@ -343,6 +337,43 @@ bool Provider::draw_models() {
     if (profile_recovered_) wrapped_text(TextTone::warning, tr("restored_the_last_working_model"));
 
     return draw_model_memory();
+}
+
+void Provider::draw_model_details(const ModelInfo& model, const Json* artifact, bool installed) {
+    const char* language = model.english_only ? "model_language_english" :
+        selected_id_ == gigaam_v4_id ? "model_language_english_russian" : "model_language_multilingual";
+    std::string summary = tr(language);
+    bool has_resource_class = false;
+    if (artifact) {
+        const auto measured_ram = artifact->find("peak_cpu_ram_mib");
+        if (measured_ram != artifact->end() && measured_ram->is_number_unsigned() && *measured_ram > 0) {
+            const auto peak = measured_ram->get<uint64_t>();
+            const char* level = peak < 300 ? "model_ram_very_light" :
+                peak < 600 ? "model_ram_light" : peak < 1000 ? "model_ram_medium" : "model_ram_heavy";
+            summary += std::string(" · ") + tr(level);
+            has_resource_class = true;
+        }
+        char size[32];
+        std::snprintf(size, sizeof(size), "%.0f", artifact->at("bytes").get<double>() / 1000000.0);
+        summary += std::string(" · ") + size + " " + tr("mb") + " · " + tr(installed ? "found_locally" : "not_installed");
+    }
+
+    const float room = ImGui::GetContentRegionAvail().x;
+    const float right = ImGui::GetCursorPosX() + room;
+    const float details_width = ImGui::GetTreeNodeToLabelSpacing() + ImGui::CalcTextSize(tr("model_details")).x;
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    wrapped_text(TextTone::muted, summary.c_str());
+    if (has_resource_class) setting_tooltip("model_ram_tooltip");
+    if (ImGui::GetItemRectSize().x + spacing + details_width <= room) ImGui::SameLine(right - details_width);
+    if (blue_tree_node("model_details", ImGuiTreeNodeFlags_NoTreePushOnOpen)) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.f, 10.f});
+        if (ImGui::BeginChild("model-description", {}, settings_panel_flags))
+            wrapped_text(TextTone::muted, tr(model.description_key));
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+    }
 }
 
 void Provider::draw_models_folder() {
@@ -387,11 +418,7 @@ void Provider::draw_models_folder() {
         return !usable_model(model);
     });
     if (!incompatible) return;
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(0, 0, 0, 0));
-    const bool show_incompatible = ImGui::TreeNode(ui_label("incompatible_files"));
-    ImGui::PopStyleColor(2);
-    if (!show_incompatible) return;
+    if (!blue_tree_node("incompatible_files")) return;
     for (const auto& model : models_) {
         if (usable_model(model)) continue;
         const auto path = fs::u8path(model.at("path").get<std::string>()).filename().u8string();
@@ -410,28 +437,94 @@ bool Provider::draw_recognition_settings() {
     ImGui::BeginDisabled(broker_.busy());
     bool changed = false;
     const auto& active = broker_.settings().profile;
-    if (active.nemotron()) {
-        const char* ids[] = {"auto", "en-US", "fr-FR", "es-ES"};
+    if (active.id == gigaam_v4_id) {
+        const char* modes[] = {tr("alphabet_auto"), tr("alphabet_prefer_english")};
+        int mode = preferences_settings_.gigaam_prefer_english ? 1 : 0;
+        settings_label("alphabet_preference", "alphabet_preference_hint");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("##alphabet-preference", &mode, modes, IM_ARRAYSIZE(modes))) {
+            preferences_settings_.gigaam_prefer_english = mode == 1;
+            changed = true;
+        }
+    }
+    if (active.nemotron() || active.gigaam_multilingual_v2()) {
+        const char* nemotron_ids[] = {"auto", "en-US", "fr-FR", "es-ES"};
+        const char* gigaam_ids[] = {"auto", "en", "fr", "es"};
+        const auto* ids = active.nemotron() ? nemotron_ids : gigaam_ids;
+        auto& language = active.nemotron() ? preferences_settings_.language : preferences_settings_.gigaam_language;
         const char* languages[] = {ui_label("auto"), "English", "Français", "Español"};
         int index = 0;
-        for (int i = 1; i < 4; ++i) if (preferences_settings_.language == ids[i]) index = i;
+        for (int i = 1; i < IM_ARRAYSIZE(languages); ++i) if (language == ids[i]) index = i;
         settings_label("recognition_language");
         ImGui::SetNextItemWidth(-1);
-        if (ImGui::Combo("##recognition-language", &index, languages, 4)) {
-            preferences_settings_.language = ids[index];
+        if (ImGui::Combo("##recognition-language", &index, languages, IM_ARRAYSIZE(languages))) {
+            language = ids[index];
             changed = true;
         }
     }
     bool early = active.streaming() && preferences_settings_.early;
-    if (active.streaming() && settings_checkbox("early_decoding", &early)) {
-        preferences_settings_.early = early;
-        changed = true;
+    if (active.streaming()) {
+        const char* modes[] = {tr("early_decoding_disabled"), tr("early_decoding_enabled")};
+        int mode = early ? 1 : 0;
+        const bool paired = begin_paired_fields("streaming-controls", ImGui::GetStyle().ItemSpacing.x);
+        if (paired) ImGui::TableNextColumn();
+        settings_label("early_decoding");
+        if (paired) {
+            ImGui::TableNextColumn();
+            settings_label("stream_block_duration", "stream_block_duration_hint");
+            ImGui::TableNextColumn();
+        }
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        if (ImGui::Combo("##early-decoding", &mode, modes, IM_ARRAYSIZE(modes))) {
+            preferences_settings_.early = early = mode == 1;
+            changed = true;
+        }
+        if (paired) ImGui::TableNextColumn();
+        else settings_label("stream_block_duration", "stream_block_duration_hint");
+
+        const bool nemotron = active.nemotron();
+        const auto mask = broker_.nemotron_chunk_mask().value_or(nemotron_catalog_contexts);
+        const auto supports_context = [&](int ms) {
+            return nemotron ? nemotron_supports_chunk(ms, mask) : gigaam_supports_context(ms);
+        };
+        const auto saved = preferences_settings_.stream_profiles_ms.find(active.id);
+        const int default_context = nemotron ? 0 : gigaam_default_context_ms;
+        const int chosen = saved != preferences_settings_.stream_profiles_ms.end() && supports_context(saved->second)
+            ? saved->second : default_context;
+        const auto duration_label = [](int ms) {
+            char text[48];
+            std::snprintf(text, sizeof(text), tr("stream_duration_ms"), static_cast<unsigned>(ms));
+            return std::string(text);
+        };
+        const auto preview = chosen ? duration_label(chosen) : std::string(tr("stream_model_default"));
+        ImGui::BeginDisabled(!early);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        if (ImGui::BeginCombo("##stream-profile", preview.c_str())) {
+            if (nemotron && ImGui::Selectable(tr("stream_model_default"), chosen == 0) && chosen != 0) {
+                preferences_settings_.stream_profiles_ms.erase(active.id);
+                changed = true;
+            }
+            const auto count = nemotron ? nemotron_context_count : std::size(gigaam_contexts_ms);
+            for (size_t i = 0; i < count; ++i) {
+                const int ms = nemotron ? (static_cast<int>(i) + 1) * nemotron_frame_ms : gigaam_contexts_ms[i];
+                if (!supports_context(ms)) continue;
+                const auto label = duration_label(ms);
+                if (ImGui::Selectable(label.c_str(), ms == chosen) && ms != chosen) {
+                    preferences_settings_.stream_profiles_ms[active.id] = ms;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        if (paired) end_paired_fields();
     }
     if (active.supports_beam()) {
-        settings_label("decoding_paths", "decoding_paths_hint");
+        settings_label("decoding_paths", early ? "decoding_paths_stream_hint" : "decoding_paths_hint");
+        ImGui::BeginDisabled(early);
         const auto button_width = ImGui::GetFrameHeight() + 6.f;
         for (int paths = 1; paths <= int(XSL_MAX_CANDIDATES); ++paths) {
-            const bool selected = preferences_settings_.beam_width == paths;
+            const bool selected = (early ? 1 : preferences_settings_.beam_width) == paths;
             if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
             if (ImGui::Button(std::to_string(paths).c_str(), {button_width, 0}) && !selected) {
                 preferences_settings_.beam_width = paths;
@@ -440,6 +533,7 @@ bool Provider::draw_recognition_settings() {
             if (selected) ImGui::PopStyleColor();
             if (paths < int(XSL_MAX_CANDIDATES)) ImGui::SameLine();
         }
+        ImGui::EndDisabled();
     }
     if (active.supports_vocabulary()) {
         bool enabled = preferences_settings_.vocabulary_enabled;
@@ -456,8 +550,7 @@ bool Provider::draw_recognition_settings() {
             column_width >= ImGui::CalcTextSize(tr("vocabulary_bias")).x;
         const auto mode_width = has_weight ? room : std::min(120.f, room);
         const char* modes[] = {tr("vocabulary_bias_enabled"), tr("vocabulary_bias_disabled")};
-        int mode = enabled && !early ? 0 : 1;
-        ImGui::BeginDisabled(early);
+        int mode = enabled ? 0 : 1;
         const bool paired = columns && begin_paired_fields("vocabulary-controls");
         if (paired) ImGui::TableNextColumn();
         settings_label("vocabulary_bias", "vocabulary_bias_help");
@@ -497,12 +590,6 @@ bool Provider::draw_recognition_settings() {
             ImGui::EndDisabled();
         }
         if (paired) end_paired_fields();
-        ImGui::EndDisabled();
-        if (early) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("%s", tr("vocabulary_requires_decoding_after_release"));
-            ImGui::PopStyleColor();
-        }
     }
 
     ImGui::EndDisabled();

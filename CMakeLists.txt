@@ -19,6 +19,7 @@ endif()
 option(XSL_BUILD_PLUGINS "Build the native X-Plane plugins" ON)
 option(XSL_LINUX_AVX2 "Tune the Linux development engine for a CPU with AVX2 and FMA" OFF)
 option(XSL_VULKAN "Build the Vulkan inference back end" OFF)
+option(GGML_CCACHE "Use ccache or sccache for ggml when available" OFF)
 set(xsl_metal_default OFF)
 if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
         (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")))
@@ -61,8 +62,8 @@ else()
 endif()
 
 FetchContent_Declare(transcribe
-    URL https://codeload.github.com/handy-computer/transcribe.cpp/tar.gz/f88d1ce661eca0d85a7dfb80be8a6c9edb63375f
-    URL_HASH SHA256=a179a821bf37b2f66ce7a0269ed9534c42f6fd5d3ef2e87ec4ce1b8da697a92d
+    URL https://codeload.github.com/handy-computer/transcribe.cpp/tar.gz/009bcf1ce218f8fd5be88ee255ce456bce246610
+    URL_HASH SHA256=8abe3ce9f8660b1aba272eda6872ccada5b9f068220f1c20c7183b8e1a984572
     SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/transcribe-upstream-src"
     SOURCE_SUBDIR xsl-populate-only)
 FetchContent_Declare(json URL https://codeload.github.com/nlohmann/json/tar.gz/55f93686c01528224f448c19128836e7df245f72)
@@ -86,7 +87,7 @@ add_library(xsl_core STATIC src/core.cpp src/process.cpp src/engine_supervisor.c
 target_include_directories(xsl_core PUBLIC include src)
 target_link_libraries(xsl_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
 if(WIN32)
-    target_compile_definitions(xsl_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(xsl_core PUBLIC NOMINMAX PRIVATE WIN32_LEAN_AND_MEAN)
     target_link_libraries(xsl_core PUBLIC ole32 uuid user32)
 endif()
 
@@ -96,6 +97,7 @@ xsl_embed_fluid_recipes(xsl-engine)
 target_include_directories(xsl-engine PRIVATE "${miniaudio_SOURCE_DIR}")
 target_link_libraries(xsl-engine PRIVATE xsl_core transcribe ggml ${CMAKE_DL_LIBS})
 if(WIN32)
+    target_compile_definitions(xsl-engine PRIVATE WIN32_LEAN_AND_MEAN)
     target_link_libraries(xsl-engine PRIVATE winhttp bcrypt)
     set_target_properties(xsl-engine PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     set_target_properties(transcribe PROPERTIES PREFIX "")
@@ -162,7 +164,7 @@ if(XSL_BUILD_PLUGINS)
     target_compile_definitions(xsl_imgui PUBLIC
         IMGUI_USE_WCHAR32 XPLM200=1 XPLM210=1 XPLM300=1 XPLM301=1 XPLM303=1 XPLM400=1 XPLM411=1 XPLM420=1 XPLM430=1 XPLM440=1)
     if(WIN32)
-        target_compile_definitions(xsl_imgui PUBLIC IBM=1 NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_compile_definitions(xsl_imgui PUBLIC IBM=1 NOMINMAX)
         target_link_libraries(xsl_imgui PUBLIC "${xpsdk_SOURCE_DIR}/Libraries/Win/XPLM_64.lib")
         set(xsl_plugin_binary win)
     elseif(APPLE)
@@ -199,7 +201,8 @@ if(XSL_BUILD_PLUGINS)
     if(xsl_dynamic_backends)
         install(TARGETS transcribe ggml ggml-base
             RUNTIME DESTINATION X-Speech-Listen/bin COMPONENT xsl
-            LIBRARY DESTINATION X-Speech-Listen/bin COMPONENT xsl)
+            LIBRARY DESTINATION X-Speech-Listen/bin COMPONENT xsl
+            PUBLIC_HEADER DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" EXCLUDE_FROM_ALL)
         get_property(ggml_targets DIRECTORY "${transcribe_SOURCE_DIR}/ggml/src" PROPERTY BUILDSYSTEM_TARGETS)
         set(xsl_modules)
         foreach(backend IN LISTS ggml_targets)
@@ -242,6 +245,9 @@ if(BUILD_TESTING)
     add_test(NAME abi-v1 COMMAND xsl-abi-tests)
     add_executable(xsl-tests tests/core.cpp)
     target_link_libraries(xsl-tests PRIVATE xsl_core)
+    if(WIN32)
+        target_compile_definitions(xsl-tests PRIVATE WIN32_LEAN_AND_MEAN)
+    endif()
     add_test(NAME core COMMAND xsl-tests $<TARGET_FILE:xsl-engine>)
     set_tests_properties(core PROPERTIES TIMEOUT 20)
     add_test(NAME engine-process COMMAND xsl-check --engine $<TARGET_FILE:xsl-engine> --probe)
@@ -253,7 +259,7 @@ if(BUILD_TESTING)
         add_executable(xsl-native-host tests/native_host.cpp tests/locale_engine.cpp)
         set_target_properties(xsl-native-host PROPERTIES ENABLE_EXPORTS ON CXX_VISIBILITY_PRESET default)
         target_link_libraries(xsl-native-host PRIVATE xsl_core xsl_imgui ${CMAKE_DL_LIBS})
-        add_test(NAME resize-grips COMMAND xsl-native-host --resize-grips)
+        add_test(NAME window-fonts COMMAND xsl-native-host --window-fonts)
         add_test(NAME scroll-page COMMAND xsl-native-host --scroll-page)
         add_test(NAME native-sdk-host COMMAND xsl-native-host
             $<TARGET_FILE:xsl-provider> $<TARGET_FILE:xsl-diagnostic>

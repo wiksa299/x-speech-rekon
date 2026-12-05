@@ -90,6 +90,13 @@ void Provider::draw_micro_indicator() {
     ImGui::Unindent(27);
 }
 
+void Provider::refresh_microphones(bool manual) {
+    if (!broker_.ready()) return;
+    const auto now = Clock::now();
+    if ((manual || now >= next_microphone_refresh_) && engine_.send({{"type", "microphones"}}))
+        next_microphone_refresh_ = now + 1s;
+}
+
 std::optional<std::string> Provider::microphone_label() const {
     if (preferences_settings_.microphone.empty())
         return tr("system_default");
@@ -152,7 +159,7 @@ void Provider::draw_microphone_page() {
         }
         ImGui::SameLine();
         ImGui::BeginDisabled(!broker_.ready());
-        if (ImGui::Button(refresh)) engine_.send({{"type", "microphones"}});
+        if (ImGui::Button(refresh)) refresh_microphones(true);
         ImGui::EndDisabled();
         if (preferences_settings_.microphone.empty()) {
             const auto device = std::find_if(microphones_.begin(), microphones_.end(),

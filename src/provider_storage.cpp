@@ -38,6 +38,8 @@ bool Provider::valid_catalog_entry(const Json& entry) {
     if (!string_fields(entry, {"id", "quant", "revision", "file", "sha256"}) ||
         !entry.contains("bytes") || !entry["bytes"].is_number_unsigned() || entry["bytes"] == 0 ||
         !entry.contains("urls") || !entry["urls"].is_array() || entry["urls"].empty()) return false;
+    if (const auto preferred = entry.find("preferred"); preferred != entry.end() && !preferred->is_boolean())
+        return false;
     if (const auto previous = entry.find("previous"); previous != entry.end() &&
         (entry["id"] != fluid_pro_id || !string_fields(*previous, {"revision", "sha256"}) ||
          !previous->contains("bytes") || !previous->at("bytes").is_number_unsigned() ||
@@ -69,8 +71,9 @@ std::string Provider::default_quantization_for(const std::string& model) const {
     for (const auto& entry : catalog_) {
         if (entry.at("id") != model) continue;
         const auto quantization = entry.at("quant").get<std::string>();
-        if (quantization == "Q6_K") return quantization;
-        if (fallback.empty() || quantization == "Q8_0") fallback = quantization;
+        if (entry.value("preferred", false)) return quantization;
+        if (fallback.empty() || quantization == "Q6_K" || (quantization == "Q8_0" && fallback != "Q6_K"))
+            fallback = quantization;
     }
     return fallback;
 }
@@ -100,7 +103,13 @@ void Provider::load_preferences() {
     preferences_settings_.language = preference(saved, "language", std::string("auto"));
     if (preferences_settings_.language != "en-US" && preferences_settings_.language != "fr-FR" && preferences_settings_.language != "es-ES")
         preferences_settings_.language = "auto";
+    preferences_settings_.gigaam_language = preference(saved, "gigaam_language", std::string("auto"));
+    const auto& gigaam_language = preferences_settings_.gigaam_language;
+    if (gigaam_language != "en" && gigaam_language != "fr" && gigaam_language != "es")
+        preferences_settings_.gigaam_language = "auto";
     preferences_settings_.early = preference(saved, "early", false);
+    preferences_settings_.gigaam_prefer_english = preference(saved, "gigaam_prefer_english", false);
+    preferences_settings_.stream_profiles_ms = preference(saved, "stream_profiles_ms", std::map<std::string, int>{});
     preferences_settings_.reduce_cpu_memory = preference(saved, "reduce_cpu_memory", false);
     preferences_settings_.beam_width = std::clamp(preference(saved, "beam_width", 1), 1, int(XSL_MAX_CANDIDATES));
     preferences_settings_.vocabulary_enabled = preference(saved, "vocabulary_enabled", true);
@@ -148,8 +157,10 @@ void Provider::save_preferences() {
     Json saved = {{"interface_language", interface_locale().preference()}, {"folder", folder_.u8string()}, {"path", settings.profile.path}, {"id", settings.profile.id}, {"quant", settings.profile.quant},
         {"engine_enabled", engine_mode_ != EngineMode::disabled}, {"cpu_threads", preferences_settings_.cpu_threads},
         {"microphone", settings.microphone}, {"compute", settings.compute}, {"language", settings.language},
+        {"gigaam_language", settings.gigaam_language},
+        {"gigaam_prefer_english", settings.gigaam_prefer_english},
         {"reduce_cpu_memory", settings.reduce_cpu_memory},
-        {"early", settings.early}, {"beam_width", settings.beam_width},
+        {"early", settings.early}, {"stream_profiles_ms", settings.stream_profiles_ms}, {"beam_width", settings.beam_width},
         {"vocabulary_enabled", settings.vocabulary_enabled},
         {"vocabulary_weight", settings.vocabulary_weight}, {"prepare_microphone", settings.prepare_microphone},
         {"load", int(settings.load)},

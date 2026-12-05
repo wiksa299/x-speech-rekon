@@ -219,5 +219,114 @@
     "urls": [
       "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q8_0.gguf"
     ]
+  },
+  {
+    "id": "parakeet-ultra",
+    "quant": "Q4_K_M",
+    "revision": "a1539be1b849ea7463b88343e5277b373d0c4ea9",
+    "file": "parakeet-ultra-Q4_K_M.gguf",
+    "bytes": 486280096,
+    "peak_cpu_ram_mib": 913,
+    "sha256": "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9",
+    "urls": [
+      "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf"
+    ]
+  },
+  {
+    "id": "parakeet-ultra",
+    "quant": "Q6_K",
+    "revision": "a1539be1b849ea7463b88343e5277b373d0c4ea9",
+    "file": "parakeet-ultra-Q6_K.gguf",
+    "bytes": 611196832,
+    "peak_cpu_ram_mib": 1035,
+    "sha256": "ba146253d9b5eb7c729dfa897174cb5bad0a7d05129863805e0caf7d571c7493",
+    "urls": [
+      "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q6_K.gguf"
+    ]
+  },
+  {
+    "id": "parakeet-ultra",
+    "quant": "Q8_0",
+    "revision": "a1539be1b849ea7463b88343e5277b373d0c4ea9",
+    "file": "parakeet-ultra-Q8_0.gguf",
+    "bytes": 740363168,
+    "peak_cpu_ram_mib": 1157,
+    "sha256": "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+    "urls": [
+      "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q8_0.gguf"
+    ]
+  },
+  {
+    "id": "gigaam-multilingual-v2-e2e-rnnt",
+    "quant": "Q4_K_M",
+    "revision": "900498822f139362454a97a487a9e9778ca57b01",
+    "file": "gigaam-multilingual-v2-e2e-rnnt-Q4_K_M.gguf",
+    "bytes": 465101952,
+    "peak_cpu_ram_mib": 528,
+    "sha256": "787de12c943d14c947376447260da75272e92a1ff3eb981203b3985fb82379b6",
+    "urls": [
+      "https://huggingface.co/handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf/resolve/900498822f139362454a97a487a9e9778ca57b01/gigaam-multilingual-v2-e2e-rnnt-Q4_K_M.gguf"
+    ]
+  },
+  {
+    "id": "gigaam-multilingual-v2-e2e-rnnt",
+    "quant": "Q6_K",
+    "revision": "900498822f139362454a97a487a9e9778ca57b01",
+    "file": "gigaam-multilingual-v2-e2e-rnnt-Q6_K.gguf",
+    "bytes": 641640064,
+    "peak_cpu_ram_mib": 697,
+    "sha256": "a7c4609681531417e4d73eecb03fea3120310060aaf1d977510d34fee727b956",
+    "urls": [
+      "https://huggingface.co/handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf/resolve/900498822f139362454a97a487a9e9778ca57b01/gigaam-multilingual-v2-e2e-rnnt-Q6_K.gguf"
+    ]
+  },
+  {
+    "id": "gigaam-multilingual-v2-e2e-rnnt",
+    "quant": "Q8_0",
+    "revision": "900498822f139362454a97a487a9e9778ca57b01",
+    "file": "gigaam-multilingual-v2-e2e-rnnt-Q8_0.gguf",
+    "bytes": 827548800,
+    "peak_cpu_ram_mib": 874,
+    "sha256": "7918692c4479aef98a73df426df7d0487919676880f5ce667d8c484413cfaf03",
+    "urls": [
+      "https://huggingface.co/handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf/resolve/900498822f139362454a97a487a9e9778ca57b01/gigaam-multilingual-v2-e2e-rnnt-Q8_0.gguf"
+    ]
+  },
+  {
+    "id": "granite-speech-5.0-470m-turboctc-multilingual",
+    "quant": "Q4_K_M",
+    "revision": "88845afaa7beadca4b9ec545df0dd7332349ab88",
+    "file": "granite-speech-5.0-470m-turboctc-Q4_K_M.gguf",
+    "bytes": 279170720,
+    "peak_cpu_ram_mib": 348,
+    "sha256": "959646de88d43100a82459da1c0c9d3a2b1a7536b54338b9c4fc9535bdb30970",
+    "urls": [
+      "https://huggingface.co/vladers/granite-speech-5.0-470m-turboctc-GGUF/resolve/88845afaa7beadca4b9ec545df0dd7332349ab88/granite-speech-5.0-470m-turboctc-Q4_K_M.gguf"
+    ]
+  },
+  {
+    "id": "granite-speech-5.0-470m-turboctc-multilingual",
+    "quant": "Q6_K",
+    "revision": "88845afaa7beadca4b9ec545df0dd7332349ab88",
+    "file": "granite-speech-5.0-470m-turboctc-Q6_K.gguf",
+    "bytes": 391892640,
+    "peak_cpu_ram_mib": 456,
+    "sha256": "e6c34aa2885c4c0d815c1ff7a0d10e18ad49aa1be46c488736310d9ee9cdd9ea",
+    "urls": [
+      "https://huggingface.co/vladers/granite-speech-5.0-470m-turboctc-GGUF/resolve/88845afaa7beadca4b9ec545df0dd7332349ab88/granite-speech-5.0-470m-turboctc-Q6_K.gguf"
+    ]
+  },
+  {
+    "id": "granite-speech-5.0-470m-turboctc-multilingual",
+    "quant": "Q8_0",
+    "preferred": true,
+    "revision": "88845afaa7beadca4b9ec545df0dd7332349ab88",
+    "file": "granite-speech-5.0-470m-turboctc-Q8_0.gguf",
+    "bytes": 505663136,
+    "peak_cpu_ram_mib": 569,
+    "sha256": "fc34cbe71f979a6aeb8bea08bfac88d5c62c1736c0bc845827e37c90f28e336c",
+    "urls": [
+      "https://huggingface.co/vladers/granite-speech-5.0-470m-turboctc-GGUF/resolve/88845afaa7beadca4b9ec545df0dd7332349ab88/granite-speech-5.0-470m-turboctc-Q8_0.gguf"
+    ]
   }
 ]

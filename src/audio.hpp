@@ -47,7 +47,7 @@ public:
 
     void prepare(const std::string& microphone);
     void reset();
-    void record(Recording& target, const std::string& microphone, const fs::path& injection, bool interval_peaks,
+    void record(Recording& target, const std::string& microphone, const fs::path& injection, bool report_levels,
                 const std::atomic<bool>& released, const std::atomic<bool>& cancelled,
                 const std::function<void(float, bool, size_t)>& report);
 

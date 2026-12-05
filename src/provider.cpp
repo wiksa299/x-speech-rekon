@@ -106,7 +106,7 @@ void Provider::request(int sender, XslRequest& command) {
 void Provider::menu_callback(void* owner, void*) {
     auto& self = *static_cast<Provider*>(owner);
     self.window_.show("X-Speech Listen");
-    if (self.broker_.ready()) self.engine_.send({{"type", "microphones"}});
+    self.refresh_microphones();
 }
 
 float Provider::tick_callback(float, float, int, void* owner) {
@@ -172,6 +172,7 @@ void Provider::reset_engine(uint32_t status, Clock::time_point now) {
     const bool microphone_interrupted = microphone_test_.session != 0;
     microphone_test_ = {};
     if (microphone_interrupted) microphone_test_.status = XSL_ENGINE_LOST;
+    next_microphone_refresh_ = {};
     memory_ticket_ = {};
     engine_memory_ = {};
     next_memory_sample_ = {};
@@ -266,7 +267,7 @@ bool Provider::receive_engine() {
         manually_restarting_ = false;
         broker_.engine_online(update.hello->received);
         scan();
-        if (window_.visible()) engine_.send({{"type", "microphones"}});
+        if (window_.visible()) refresh_microphones();
     }
     for (const auto& frame : update.frames) {
         broker_.expire_session(frame.received);
@@ -375,6 +376,10 @@ void Provider::start_test(TestSource source, std::string wav) {
             if (settings.language == "en-US") file = "test-en.wav";
             if (settings.language == "fr-FR") file = "test-fr.wav";
             if (settings.language == "es-ES") file = "test-es.wav";
+        } else if (settings.profile.gigaam_multilingual_v2()) {
+            if (settings.gigaam_language == "en") file = "test-en.wav";
+            if (settings.gigaam_language == "fr") file = "test-fr.wav";
+            if (settings.gigaam_language == "es") file = "test-es.wav";
         } else if (settings.profile.english_only() || settings.profile.id == gigaam_v4_id) {
             file = "test-en.wav";
         }

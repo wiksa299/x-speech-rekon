@@ -9,10 +9,11 @@
  #include <vector>
  
  namespace transcribe::gigaam {
-@@ -72,8 +74,30 @@
-     return 1.0f / (1.0f + std::exp(-x));
+@@ -126,8 +128,33 @@
  }
+ #endif
  
++#if !TRANSCRIBE_HAS_BLAS
 +// Independent accumulators allow SIMD in the beam's host-side projections
 +// without changing the order of the reference greedy reductions.
 +template <typename Product>
@@ -34,28 +35,29 @@
 +    return initial;
 +}
 +
++#endif
++
  // y = W @ x + b, where W is [out, in] row-major (numpy shape), x is
  // [in], b is [out]. b may be nullptr to skip the add.
 +template <bool beam = false>
  void matvec_add(const float * W, const float * b, const float * x, int out, int in_dim, float * y) {
  #if TRANSCRIBE_HAS_BLAS
      if (b != nullptr) {
-@@ -86,8 +110,12 @@
+@@ -139,7 +166,12 @@
+ #else
      for (int i = 0; i < out; ++i) {
-         float         acc = (b != nullptr) ? b[i] : 0.0f;
          const float * row = W + static_cast<size_t>(i) * in_dim;
--        for (int j = 0; j < in_dim; ++j) {
--            acc += row[j] * x[j];
+-        y[i]              = ((b != nullptr) ? b[i] : 0.0f) + dot_f32(row, x, in_dim);
++        const float initial = b != nullptr ? b[i] : 0.0f;
 +        if constexpr (beam) {
-+            acc = beam_sum(in_dim, acc, [&](int j) { return row[j] * x[j]; });
++            y[i] = beam_sum(in_dim, initial, [&](int j) { return row[j] * x[j]; });
 +        } else {
-+            for (int j = 0; j < in_dim; ++j) {
-+                acc += row[j] * x[j];
-+            }
-         }
-         y[i] = acc;
++            y[i] = initial + dot_f32(row, x, in_dim);
++        }
      }
-@@ -135,6 +163,7 @@
+ #endif
+ }
+@@ -185,6 +217,7 @@
  //   Wh:     [4*pred_hidden, pred_hidden]
  //   b:      [4*pred_hidden] (already collapsed bias_ih + bias_hh)
  // Gate order is PyTorch (i, f, g, o), each block size `pred_hidden`.
@@ -63,22 +65,20 @@
  static void lstm_step(const float * x,
                        const float * h_prev,
                        const float * c_prev,
-@@ -155,8 +184,12 @@
-         float         acc    = b[i];
+@@ -204,7 +237,11 @@
+     for (int i = 0; i < 4 * H; ++i) {
          const float * wx_row = Wx + static_cast<size_t>(i) * H;
          const float * wh_row = Wh + static_cast<size_t>(i) * H;
--        for (int j = 0; j < H; ++j) {
--            acc += wx_row[j] * x[j] + wh_row[j] * h_prev[j];
+-        scratch_gates[i]     = b[i] + dot_f32(wx_row, x, H) + dot_f32(wh_row, h_prev, H);
 +        if constexpr (beam) {
-+            acc = beam_sum(H, acc, [&](int j) { return wx_row[j] * x[j] + wh_row[j] * h_prev[j]; });
++            scratch_gates[i] = beam_sum(H, b[i], [&](int j) { return wx_row[j] * x[j] + wh_row[j] * h_prev[j]; });
 +        } else {
-+            for (int j = 0; j < H; ++j) {
-+                acc += wx_row[j] * x[j] + wh_row[j] * h_prev[j];
-+            }
-         }
-         scratch_gates[i] = acc;
++            scratch_gates[i] = b[i] + dot_f32(wx_row, x, H) + dot_f32(wh_row, h_prev, H);
++        }
      }
-@@ -287,6 +320,36 @@
+ #endif
+ 
+@@ -347,6 +384,36 @@
      return static_cast<int>(std::max_element(scores, scores + blank) - scores);
  }
  
@@ -115,7 +115,7 @@
  // Run RNN-T greedy decode against the encoder output. `encoded` is a
  // host-side buffer laid out [T_enc * d_model] in T-major order (each
  // contiguous d_model-sized chunk is one time step's encoder vector) —
-@@ -306,32 +369,11 @@
+@@ -366,32 +433,11 @@
      out_frames.clear();
  
      const int H        = hp.pred_hidden;
@@ -149,7 +149,7 @@
  
      std::vector<float> h_cur(H, 0.0f);
      std::vector<float> c_cur(H, 0.0f);
-@@ -442,6 +484,229 @@
+@@ -502,6 +548,229 @@
      return TRANSCRIBE_OK;
  }
  
@@ -400,7 +400,7 @@
  // per-frame linear projection (logits = W @ frame + b), followed by
 --- a/src/arch/gigaam/model.cpp
 +++ b/src/arch/gigaam/model.cpp
-@@ -536,7 +536,8 @@
+@@ -547,7 +547,8 @@
                                        int             T_enc,
                                        int             d_enc,
                                        int             utt_index,
@@ -410,24 +410,24 @@
      const int64_t t_dec_start = ggml_time_us();
  
      // Per-utterance encoder-output dump (single-shot == reference; batched ==
-@@ -554,7 +555,15 @@
+@@ -565,7 +566,15 @@
      std::vector<int> tokens;
      std::vector<int> frames;
  
 -    if (gm->hparams.head_kind == HeadKind::RNNT) {
 +    std::vector<RnntHypothesis> hypotheses;
 +    if (width > 1) {
-+        if (auto st = decode_rnnt_beam(*gc, gm->host_decoder, gm->hparams, encoded, T_enc, 10, width, bias,
-+                                       hypotheses); st != TRANSCRIBE_OK) {
++        if (auto st = decode_rnnt_beam(*gc, gm->host_decoder, gm->hparams, encoded, T_enc,
++                                       gm->hparams.rnnt_max_symbols, width, bias, hypotheses); st != TRANSCRIBE_OK) {
 +            return st;
 +        }
 +        tokens = std::move(hypotheses.front().tokens);
 +        frames = std::move(hypotheses.front().frames);
 +    } else if (gm->hparams.head_kind == HeadKind::RNNT) {
-         if (auto st = decode_rnnt_greedy(gm->host_decoder, gm->hparams, encoded, T_enc,
-                                          /*max_symbols=*/10, tokens, frames, bias);
+         if (auto st = decode_rnnt_greedy(gm->host_decoder, gm->hparams, encoded, T_enc, gm->hparams.rnnt_max_symbols,
+                                          tokens, frames, bias);
              st != TRANSCRIBE_OK) {
-@@ -578,6 +587,18 @@
+@@ -589,6 +598,18 @@
      }
  
      gc->full_text   = text;
@@ -446,7 +446,7 @@
      gc->has_result  = true;
      gc->result_kind = TRANSCRIBE_TIMESTAMPS_TOKEN;
  
-@@ -649,6 +670,8 @@
+@@ -674,6 +695,8 @@
      const auto boost = build_vocabulary_boost(*gm, params);
      gc->listen_vocabulary_applied = !boost.empty();
      const auto * bias = gc->listen_vocabulary_applied ? &boost : nullptr;
@@ -455,7 +455,7 @@
  
      // Audio that fits one window runs single-shot. Longer audio is encoded
      // window by window (plan_windows); each window's kept frames are
-@@ -678,7 +701,7 @@
+@@ -703,7 +726,7 @@
                                               static_cast<long long>(gc->enc_host.size()), enc_shape, 2,
                                               "decoder.rnnt.encoded");
          }
@@ -464,7 +464,7 @@
      }
  
      const int64_t      t_enc_start = ggml_time_us();
-@@ -729,7 +752,7 @@
+@@ -755,7 +778,7 @@
      gc->t_encode_us = ggml_time_us() - t_enc_start;
      gc->enc_host    = std::move(stitched);
  
@@ -473,7 +473,7 @@
  }
  
  // Offline batch (transcribe_run_batch): B utterances through ONE Conformer
-@@ -977,7 +1000,9 @@
+@@ -1003,7 +1026,9 @@
  }
  
  transcribe_status run_validate(const transcribe_session * session, const transcribe_run_params * params) {
@@ -486,7 +486,7 @@
  bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
 --- a/src/transcribe-phrase-boost.cpp
 +++ b/src/transcribe-phrase-boost.cpp
-@@ -123,21 +123,26 @@
+@@ -119,21 +119,26 @@
      return from.locked - from.earned;
  }
  
@@ -517,7 +517,7 @@
  }  // namespace transcribe
 --- a/src/transcribe-phrase-boost.h
 +++ b/src/transcribe-phrase-boost.h
-@@ -47,7 +47,8 @@
+@@ -44,7 +44,8 @@
  
      // Adds to logits[0, n) the score each non-blank token would earn from
      // `state`. Tokens outside [0, n) in the automaton are ignored.

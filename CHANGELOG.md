@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Offer adjustable lexical bias during early decoding with Nemotron 3.5 and both GigaAM models. Add per-model timing profiles, and an optional English alphabet preference for GigaAM v4.
+- Add Parakeet Ultra, GigaAM Multilingual v2 and Granite Speech 5.0 TurboCTC 470M in Q4_K_M, Q6_K and Q8_0. Ultra and Granite support adjustable lexical bias. GigaAM Multilingual v2 can use an explicit speech language.
+- Report inaccessible model folders, and show both file sizes when only the previous Fluid Speech Pro file is installed.
+- Reject empty test catalogs and verify the content of the French and Spanish reference transcriptions in the Windows package checks.
 - Show recognition test status beside the card title and use the same live dBFS gauge as Microphone Check. Show the timings for the same completed request in Diagnostics. Use a neutral separator below the tabs and insets at both ends of the vertical scrollbar.
 - Remove live microphone monitoring. The guided microphone check can still replay the completed recording.
 - Let users click anywhere on an Activity card to toggle details, clarify the subscriber list, and show the ABI version in Diagnostics.

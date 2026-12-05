@@ -1,0 +1,417 @@
+--- a/src/arch/granite5_ctc/decoder.h
++++ b/src/arch/granite5_ctc/decoder.h
+@@ -27,6 +27,7 @@
+ 
+ namespace transcribe {
+ class Tokenizer;
++class PhraseBoost;
+ }
+ 
+ struct transcribe_session;
+@@ -43,6 +44,9 @@
+ // Greedy argmax + CTC collapse over [vocab, T] logits in row-major
+ // [T, vocab] host order (i.e. ggml ne = [vocab, T] read contiguously).
+ void ctc_greedy_collapse(const float * logits, int t_len, int vocab, int blank_id, std::vector<CtcToken> & out_tokens);
++
++bool ctc_prefix_decode(const float * logits, int t_len, int vocab, int blank_id, const PhraseBoost & bias,
++                       transcribe_session & session, std::vector<CtcToken> & out_tokens);
+ 
+ // Milliseconds per encoder frame. Every subsampling block halves the
+ // rate on top of the frontend's hop and frame stacking:
+--- a/src/arch/granite5_ctc/decoder.cpp
++++ b/src/arch/granite5_ctc/decoder.cpp
+@@ -3,12 +3,17 @@
+ #include "decoder.h"
+ 
+ #include "transcribe-log.h"
++#include "transcribe-phrase-boost.h"
+ #include "transcribe-session.h"
+ #include "transcribe-tokenizer.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <iterator>
++#include <limits>
++#include <map>
++#include <numeric>
+ #include <string>
+ #include <vector>
+ 
+@@ -93,6 +98,133 @@
+     }
+ }
+ 
++namespace {
++
++using TokenIds = std::vector<int>;
++constexpr float no_path = -std::numeric_limits<float>::infinity();
++
++float log_add(float a, float b) {
++    if (a == no_path) return b;
++    if (b == no_path) return a;
++    return std::max(a, b) + std::log1p(std::exp(-std::abs(a - b)));
++}
++
++// The total sums equivalent CTC alignments. Keep a separate best alignment
++// only to provide representative source frames to the existing result API.
++struct CtcPath {
++    float total = no_path;
++    float best = no_path;
++    std::vector<int> frames;
++
++    void accumulate(const CtcPath & from, float score, int emitted_at = -1) {
++        if (from.total == no_path) return;
++        total = log_add(total, from.total + score);
++        if (from.best + score > best) {
++            best = from.best + score;
++            frames = from.frames;
++            if (emitted_at >= 0) frames.push_back(emitted_at);
++        }
++    }
++};
++
++struct CtcPrefix {
++    CtcPath blank;
++    CtcPath speech;
++    int state = PhraseBoost::root;
++
++    float score() const { return log_add(blank.total, speech.total); }
++};
++
++using PrefixEntry = std::pair<TokenIds, CtcPrefix>;
++
++} // namespace
++
++bool ctc_prefix_decode(const float * logits, int t_len, int vocab, int blank_id, const PhraseBoost & bias,
++                       transcribe_session & session, std::vector<CtcToken> & out_tokens) {
++    constexpr size_t beam_width = 4;
++    constexpr int acoustic_top = 16;
++    constexpr float maximum_context_gap = 5.0f;
++
++    out_tokens.clear();
++    if (logits == nullptr || t_len <= 0 || blank_id < 0 || blank_id >= vocab) return true;
++
++    std::vector<PrefixEntry> beam(1);
++    beam.front().second.blank.total = 0.0f;
++    beam.front().second.blank.best = 0.0f;
++    std::vector<int> indices(vocab);
++    const int top_count = std::min(vocab, acoustic_top);
++    for (int t = 0; t < t_len; ++t) {
++        if (session.poll_abort()) return false;
++        const float * row = logits + static_cast<size_t>(t) * vocab;
++        std::iota(indices.begin(), indices.end(), 0);
++        const auto better_label = [&](int a, int b) {
++            return row[a] == row[b] ? a < b : row[a] > row[b];
++        };
++        std::partial_sort(indices.begin(), indices.begin() + top_count, indices.end(), better_label);
++        const float peak = row[indices.front()];
++        double exp_sum = 0.0;
++        for (int i = 0; i < vocab; ++i) exp_sum += std::exp(static_cast<double>(row[i] - peak));
++        const float log_normalizer = peak + std::log(exp_sum);
++
++        std::map<TokenIds, CtcPrefix> next;
++        for (const auto & [ids, prefix] : beam) {
++            auto & unchanged = next[ids];
++            unchanged.state = prefix.state;
++            unchanged.blank.accumulate(prefix.blank, row[blank_id] - log_normalizer);
++            unchanged.blank.accumulate(prefix.speech, row[blank_id] - log_normalizer);
++
++            std::vector<int> labels(indices.begin(), indices.begin() + top_count);
++            const int last = ids.empty() ? -1 : ids.back();
++            if (last >= 0) labels.push_back(last);
++            for (const auto & edge : bias.edges(prefix.state)) {
++                if (edge.token >= 0 && edge.token < vocab && peak - row[edge.token] <= maximum_context_gap)
++                    labels.push_back(edge.token);
++            }
++            std::sort(labels.begin(), labels.end());
++            labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
++            for (const int label : labels) {
++                if (label == blank_id) continue;
++                const float acoustic = row[label] - log_normalizer;
++                if (label == last) {
++                    unchanged.speech.accumulate(prefix.speech, acoustic);
++                    if (prefix.blank.total == no_path) continue;
++                }
++                auto extension = ids;
++                extension.push_back(label);
++                auto & appended = next[extension];
++                const float delta = bias.delta(prefix.state, label);
++                appended.state = bias.next(prefix.state, label);
++                appended.speech.accumulate(prefix.blank, acoustic + delta, t);
++                if (label != last) appended.speech.accumulate(prefix.speech, acoustic + delta, t);
++            }
++        }
++
++        beam.assign(std::make_move_iterator(next.begin()), std::make_move_iterator(next.end()));
++        const auto rank = [&](const PrefixEntry & entry) {
++            const auto & prefix = entry.second;
++            const float unfinished = t + 1 == t_len ? bias.unfinished_bonus(prefix.state) : 0.0f;
++            return prefix.score() - unfinished;
++        };
++        const auto better_prefix = [&](const PrefixEntry & a, const PrefixEntry & b) {
++            const float ra = rank(a);
++            const float rb = rank(b);
++            return ra == rb ? a.first < b.first : ra > rb;
++        };
++        const size_t retained = std::min(beam.size(), beam_width);
++        std::partial_sort(beam.begin(), beam.begin() + retained, beam.end(), better_prefix);
++        beam.resize(retained);
++    }
++
++    const auto & [ids, winner] = beam.front();
++    const auto & alignment = winner.blank.best > winner.speech.best ? winner.blank : winner.speech;
++    for (size_t i = 0; i < ids.size(); ++i) {
++        const int frame = alignment.frames[i];
++        const float * row = logits + static_cast<size_t>(frame) * vocab;
++        out_tokens.push_back(CtcToken{ids[i], softmax_prob(row, vocab, ids[i]), frame});
++    }
++    return true;
++}
++
+ double ms_per_encoder_frame(const Granite5CtcHParams & hp) {
+     if (hp.fe_sample_rate <= 0) {
+         return 0.0;
+--- a/src/arch/granite5_ctc/model.cpp
++++ b/src/arch/granite5_ctc/model.cpp
+@@ -18,7 +18,10 @@
+ #include "transcribe-debug.h"
+ #include "transcribe-load-common.h"
+ #include "transcribe-loader.h"
++#include "transcribe-listen-decode.h"
+ #include "transcribe-log.h"
++#include "transcribe-phrase-boost.h"
++#include "transcribe-prompting.h"
+ #include "transcribe-meta.h"
+ #include "weights.h"
+ 
+@@ -193,6 +196,9 @@
+         m->mel.emplace(cfg);
+     }
+ 
++    set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY,
++                m->tok.has_encoder() || m->tok.model_type() == "bpe");
++
+     // Reopen for tensor metadata.
+     gguf_init_params init_params{};
+     init_params.no_alloc     = true;
+@@ -223,6 +229,7 @@
+         gguf_free(gguf_data);
+         return st;
+     }
++    m->listen_gpu_weight_bytes = m->weight_storage.gpu_bytes(m->primary_backend);
+     gguf_free(gguf_data);
+ 
+     if (auto st = fuse_batch_norm(*m); st != TRANSCRIBE_OK) {
+@@ -354,20 +361,64 @@
+     return TRANSCRIBE_OK;
+ }
+ 
+-// Host CTC greedy decode of one utterance's logits slice, publishing into
++PhraseBoost build_vocabulary_boost(const Granite5CtcModel & model, const transcribe_run_params * params) {
++    PhraseBoost boost;
++    const float weight = listen_vocabulary_boost(params, 3.0f);
++    if (weight <= 0.0f || !params || params->n_vocabulary == 0 ||
++        !has_feature(&model, TRANSCRIBE_FEATURE_VOCABULARY)) {
++        return boost;
++    }
++
++    auto spellings = prompting::terms(params);
++    const auto count = spellings.size();
++    for (size_t i = 0; i < count; ++i) {
++        auto alternate = spellings[i];
++        if (alternate.empty()) continue;
++        char & first = alternate.front();
++        if (first >= 'a' && first <= 'z') first = static_cast<char>(first - 'a' + 'A');
++        else if (first >= 'A' && first <= 'Z') first = static_cast<char>(first - 'A' + 'a');
++        else continue;
++        spellings.push_back(std::move(alternate));
++    }
++
++    const auto & tokenizer = model.tok;
++    std::vector<std::vector<int32_t>> phrases;
++    if (tokenizer.model_type() == "bpe") {
++        if (tokenizer.encode_sentencepiece_bpe_batch(spellings, phrases, true) != TRANSCRIBE_OK) return boost;
++    } else {
++        for (const auto & spelling : spellings) {
++            for (const auto & prefix : {"", " "}) {
++                std::vector<int32_t> ids;
++                if (tokenizer.encode(prefix + spelling, ids) == TRANSCRIBE_OK) phrases.push_back(std::move(ids));
++            }
++        }
++    }
++    const auto invalid = [&](int32_t token) {
++        return token < 0 || token >= model.hparams.enc_output_dim || token == model.hparams.blank_id ||
++               tokenizer.is_unknown(token) || tokenizer.is_control(token);
++    };
++    phrases.erase(std::remove_if(phrases.begin(), phrases.end(), [&](const auto & tokens) {
++        return tokens.empty() || std::any_of(tokens.begin(), tokens.end(), invalid);
++    }), phrases.end());
++    boost.build(phrases, weight, weight / 4.0f);
++    return boost;
++}
++
++// Host CTC decode of one utterance's logits slice, publishing into
+ // the session's scratch result slot.
+ // `utt_index` tags the per-utterance logits dump for the batch parity
+ // gate: -1 (single-shot) writes `dec.ctc_logits`, b >= 0 writes
+ // `dec.ctc_logits.b{b}`. The slice is cut to the utterance's own valid
+ // frame count, so a batched dump is shape-comparable with its
+ // single-shot counterpart.
+-void decode_and_populate(Granite5CtcSession * cc,
++transcribe_status decode_and_populate(Granite5CtcSession * cc,
+                          Granite5CtcModel *   cm,
+                          const float *        logits,
+                          int                  t_valid,
+                          int                  vocab,
+                          int64_t              clip_ms,
+-                         int                  utt_index) {
++                         int                  utt_index,
++                         const PhraseBoost * bias = nullptr) {
+     if (transcribe::debug::enabled()) {
+         std::string name = "dec.ctc_logits";
+         if (utt_index >= 0) {
+@@ -379,16 +430,24 @@
+     }
+     const int64_t         t_dec_start = ggml_time_us();
+     std::vector<CtcToken> toks;
+-    ctc_greedy_collapse(logits, t_valid, vocab, cm->hparams.blank_id, toks);
++    cc->listen_vocabulary_applied = bias && !bias->empty();
++    if (cc->listen_vocabulary_applied) {
++        if (!ctc_prefix_decode(logits, t_valid, vocab, cm->hparams.blank_id, *bias, *cc, toks))
++            return TRANSCRIBE_ERR_ABORTED;
++    } else {
++        ctc_greedy_collapse(logits, t_valid, vocab, cm->hparams.blank_id, toks);
++    }
+     build_result(*cc, cm->tok, cm->hparams, toks, clip_ms);
+     cc->t_decode_us = ggml_time_us() - t_dec_start;
++    return TRANSCRIBE_OK;
+ }
+ 
+ int64_t clip_ms_for(const Granite5CtcHParams & hp, int n_samples) {
+     return (hp.fe_sample_rate > 0) ? (static_cast<int64_t>(n_samples) * 1000 / hp.fe_sample_rate) : 0;
+ }
+ 
+-transcribe_status encode_and_decode(Granite5CtcSession * cc, Granite5CtcModel * cm, const float * pcm, int n_samples) {
++transcribe_status encode_and_decode(Granite5CtcSession * cc, Granite5CtcModel * cm, const float * pcm, int n_samples,
++                                   const transcribe_run_params * params) {
+     const auto & hp = cm->hparams;
+ 
+     const int64_t t_mel_start = ggml_time_us();
+@@ -413,14 +472,14 @@
+     cc->logits_buf.assign(static_cast<size_t>(t_out) * vocab, 0.0f);
+     ggml_backend_tensor_get(eb.ctc_logits, cc->logits_buf.data(), 0, cc->logits_buf.size() * sizeof(float));
+ 
+-    decode_and_populate(cc, cm, cc->logits_buf.data(), t_out, vocab, clip_ms_for(hp, n_samples),
+-                        /*utt_index=*/-1);
+-    return TRANSCRIBE_OK;
++    const auto lexicon = build_vocabulary_boost(*cm, params);
++    return decode_and_populate(cc, cm, cc->logits_buf.data(), t_out, vocab, clip_ms_for(hp, n_samples),
++                               /*utt_index=*/-1, &lexicon);
+ }
+ 
+ }  // namespace
+ 
+-transcribe_status run(transcribe_session * session, const float * pcm, int n_samples, const transcribe_run_params *) {
++transcribe_status run(transcribe_session * session, const float * pcm, int n_samples, const transcribe_run_params * params) {
+     if (session == nullptr || pcm == nullptr || n_samples <= 0) {
+         return TRANSCRIBE_ERR_INVALID_ARG;
+     }
+@@ -436,10 +495,8 @@
+ 
+     transcribe::debug::init();
+ 
+-    // The model is monolingual English and carries no language
+-    // conditioning anywhere in the graph, so an explicit `--language`
+-    // hint and auto both run the identical forward. Nothing to branch on.
+-    return encode_and_decode(cc, cm, pcm, n_samples);
++    // The encoder has no language conditioning input.
++    return encode_and_decode(cc, cm, pcm, n_samples, params);
+ }
+ 
+ // Offline batch (transcribe_run_batch). The whole model is the encoder,
+@@ -521,13 +578,13 @@
+             cc->logits_buf.assign(utt_elems * static_cast<size_t>(n), 0.0f);
+             ggml_backend_tensor_get(eb.ctc_logits, cc->logits_buf.data(), 0, cc->logits_buf.size() * sizeof(float));
+ 
++            const auto lexicon = build_vocabulary_boost(*cm, params);
+             return transcribe::decode_batch_slices(
+                 cc, n, cc->logits_buf.data(), utt_elems, cc->t_encode_us, total_mel_us,
+                 [&](int b, const float * logits_b) -> transcribe_status {
+                     const int t_valid = std::min(eb.real_lens_out[static_cast<size_t>(b)], t_out);
+-                    decode_and_populate(cc, cm, logits_b, t_valid, vocab, clip_ms_for(cm->hparams, n_samples[b]),
+-                                        /*utt_index=*/b);
+-                    return TRANSCRIBE_OK;
++                    return decode_and_populate(cc, cm, logits_b, t_valid, vocab,
++                                               clip_ms_for(cm->hparams, n_samples[b]), /*utt_index=*/b, &lexicon);
+                 });
+         }
+         // Fall through to the serial path on an encoder failure (usually
+@@ -551,6 +608,14 @@
+         cc->batch_results.push_back(cc->capture_result(st));
+     }
+     return TRANSCRIBE_OK;
++}
++
++static transcribe_status run_validate(const transcribe_session * session, const transcribe_run_params * params) {
++    return validate_listen_decode(params, false, has_feature(session->model, TRANSCRIBE_FEATURE_VOCABULARY));
++}
++
++static bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
++    return slot == TRANSCRIBE_EXT_SLOT_RUN && kind == TRANSCRIBE_EXT_KIND_LISTEN_DECODE;
+ }
+ 
+ extern const Arch arch = {
+@@ -564,7 +629,8 @@
+     /* .stream_feed      = */ nullptr,
+     /* .stream_finalize  = */ nullptr,
+     /* .stream_reset     = */ nullptr,
+-    /* .accepts_ext_kind = */ nullptr,
++    /* .accepts_ext_kind = */ accepts_ext_kind,
++    /* .run_validate     = */ run_validate,
+ };
+ 
+ }  // namespace transcribe::granite5_ctc
+--- a/src/transcribe-phrase-boost.cpp
++++ b/src/transcribe-phrase-boost.cpp
+@@ -22,7 +22,7 @@
+     return (it != c.end() && it->first == token) ? it->second : -1;
+ }
+ 
+-void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float score) {
++void PhraseBoost::build(const std::vector<std::vector<int32_t>> & phrases, float score, float first_score) {
+     nodes_.assign(1, Node{});
+     edges_.clear();
+     score_ = score;
+@@ -39,7 +39,7 @@
+             if (next < 0) {
+                 next = static_cast<int>(nodes_.size());
+                 Node node;
+-                node.earned = nodes_[static_cast<size_t>(state)].earned + (state == root ? 0.0f : score);
++                node.earned = nodes_[static_cast<size_t>(state)].earned + (state == root ? first_score : score);
+                 nodes_.push_back(node);
+                 end.push_back(false);
+                 auto & c = nodes_[static_cast<size_t>(state)].children;
+--- a/src/transcribe-phrase-boost.h
++++ b/src/transcribe-phrase-boost.h
+@@ -32,8 +32,9 @@
+     // `score` is in logit units (natural log), applied per matched token after
+     // a term's first one: the first piece is often a short, common word start,
+     // and a bonus there rewrites ordinary words. A term is completed once the
+-    // model has begun it, and nothing is started for it.
+-    void build(const std::vector<std::vector<int32_t>> & phrases, float score);
++    // model has begun it. Decoders can optionally reward its first piece.
++    // Any unfinished reward is given back if the next piece breaks the match.
++    void build(const std::vector<std::vector<int32_t>> & phrases, float score, float first_score = 0.0f);
+ 
+     bool empty() const { return nodes_.size() <= 1; }
+ 
+@@ -61,6 +62,8 @@
+         float   delta;
+     };
+ 
++    const std::vector<Edge> & edges(int state) const { return edges_[state]; }
++
+   private:
+     struct Node {
+         std::vector<std::pair<int32_t, int>> children;       // sorted by token

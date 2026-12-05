@@ -18,7 +18,6 @@
 namespace xsl {
 
 namespace {
-constexpr int resize_grip_size = 18;
 constexpr int max_window_extent = 32767;
 constexpr std::size_t max_input_glyphs = 4096;
 constexpr ImVec2 tab_padding{10.f, 7.f};
@@ -163,8 +162,11 @@ bool begin_scroll_page(const char* id) {
 
 Window::Window(std::function<void()> draw, int width, int height, const std::filesystem::path& fallback_font,
                XPLMWindowDecoration decoration, bool section_headings, int minimum_width)
-    : draw_content_(std::move(draw)), fallback_font_(fallback_font), section_headings_(section_headings),
-      clipboard_(fallback_font.parent_path() / "bin" / "xsl-engine.exe") {
+    : draw_content_(std::move(draw)), fallback_font_(fallback_font), section_headings_(section_headings)
+#ifdef _WIN32
+    , clipboard_(fallback_font.parent_path() / "bin" / "xsl-engine.exe")
+#endif
+{
     const auto previous = ImGui::GetCurrentContext();
     imgui_ = ImGui::CreateContext();
     ImGui::SetCurrentContext(previous);
@@ -216,7 +218,6 @@ Window::Window(std::function<void()> draw, int width, int height, const std::fil
     params.drawWindowFunc = draw_cb;
     params.handleMouseClickFunc = click_cb;
     params.handleKeyFunc = key_cb;
-    params.handleCursorFunc = cursor_cb;
     params.handleMouseWheelFunc = wheel_cb;
     params.refcon = this;
     params.decorateAsFloatingWindow = decoration;
@@ -225,8 +226,6 @@ Window::Window(std::function<void()> draw, int width, int height, const std::fil
     window_ = XPLMCreateWindowEx(&params);
     if (window_ && minimum_width > 0)
         XPLMSetWindowResizingLimits(window_, minimum_width, 1, max_window_extent, max_window_extent);
-    else if (window_ && decoration == xplm_WindowDecorationSelfDecoratedResizable)
-        XPLMSetWindowResizingLimits(window_, 280, 150, 1100, 1000);
 }
 
 void Window::build_fonts() {
@@ -441,7 +440,7 @@ void Window::section_heading(const char* text, bool field_label) const {
     if (field_label)
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, control_label_gap});
     ImGui::PushFont(heading_font_);
-    ImGui::PushStyleColor(ImGuiCol_Text, {0.50f, 0.74f, 1.0f, 1.0f});
+    ImGui::PushStyleColor(ImGuiCol_Text, blue_text);
     ImGui::TextWrapped("%s", text);
     ImGui::PopStyleColor();
     ImGui::PopFont();
@@ -499,7 +498,6 @@ void Window::hide() {
     Context context(imgui_);
     mouse_down_ = false;
     dragging_ = false;
-    resize_direction_ = 0;
     paste_field_ = 0;
     paste_text_.reset();
     ImGui::GetIO().AddMouseButtonEvent(0, false);
@@ -554,38 +552,15 @@ void Window::draw_cb(XPLMWindowID, void* data) {
     catch (const std::exception&) { XPLMDebugString("XPLM ImGui window rendering failed\n"); }
 }
 
-void Window::resize_from_grip(int x, int y) {
-    int left, top, right, bottom;
-    XPLMGetScreenBoundsGlobal(&left, &top, &right, &bottom);
-    auto area = resize_start_;
-    const bool from_left = resize_direction_ < 0;
-    const int max_width = std::max(1, std::min(1100, from_left ? area[2] - left : right - area[0]));
-    const int max_height = std::max(1, std::min(1000, area[1] - bottom));
-    const int width = std::clamp(area[2] - area[0] + resize_direction_ * (x - drag_x_), std::min(280, max_width), max_width);
-    const int height = std::clamp(area[1] - area[3] - (y - drag_y_), std::min(150, max_height), max_height);
-    if (from_left) area[0] = area[2] - width;
-    else area[2] = area[0] + width;
-    area[3] = area[1] - height;
-    set_bounds(area);
-}
-
 int Window::click_cb(XPLMWindowID, int x, int y, XPLMMouseStatus status, void* data) {
     auto& self = *static_cast<Window*>(data);
     Context context(self.imgui_);
     if (status == xplm_MouseDown) {
         const auto area = self.bounds();
-        self.resize_direction_ = 0;
-        if (self.resize_grips_ && y >= area[3] && y < area[3] + resize_grip_size) {
-            if (x >= area[0] && x < area[0] + resize_grip_size) self.resize_direction_ = -1;
-            else if (x <= area[2] && x > area[2] - resize_grip_size) self.resize_direction_ = 1;
-        }
-        self.resize_start_ = area;
-        self.dragging_ = !self.resize_direction_ && self.drag_height_ && y <= area[1] && y > area[1] - self.drag_height_ &&
-                         x >= area[0] && x < area[2] - self.reserved_right_;
+        self.dragging_ = self.drag_height_ && y <= area[1] && y > area[1] - self.drag_height_ &&
+                         x >= area[0] && x < area[2];
         self.drag_x_ = x;
         self.drag_y_ = y;
-    } else if (status == xplm_MouseDrag && self.resize_direction_) {
-        self.resize_from_grip(x, y);
     } else if (status == xplm_MouseDrag && self.dragging_) {
         auto area = self.bounds();
         area[0] += x - self.drag_x_;
@@ -597,8 +572,6 @@ int Window::click_cb(XPLMWindowID, int x, int y, XPLMMouseStatus status, void* d
         self.drag_y_ = y;
     } else if (status == xplm_MouseUp) {
         self.dragging_ = false;
-        if (self.resize_direction_) self.resize_from_grip(x, y);
-        self.resize_direction_ = 0;
     }
     self.position(x, y);
     if (status != xplm_MouseDrag) {
@@ -634,7 +607,6 @@ void Window::draw() {
     XPLMGetMouseLocationGlobal(&x, &y);
     position(x, y);
     io.DisplaySize = {float(right - left), float(top - bottom)};
-    io.FontGlobalScale = font_scale_;
     io.DeltaTime = std::max(0.001f, XPLMGetElapsedTime() - frame_time_);
     frame_time_ = XPLMGetElapsedTime();
     io.DeltaTime = std::min(io.DeltaTime, 0.1f);
@@ -658,19 +630,6 @@ void Window::draw() {
     if (paste_text_ || paste_field_ != ImGui::GetActiveID()) paste_field_ = 0;
     paste_text_.reset();
     draw_clipboard_notice();
-    if (resize_grips_ && show_resize_grips_) {
-        auto* draw = ImGui::GetForegroundDrawList();
-        const auto line = [&](int side, float offset) {
-            const float x = side < 0 ? 4.f : io.DisplaySize.x - 4.f;
-            const float y = io.DisplaySize.y - 4.f;
-            const ImU32 color = ImGui::GetColorU32(side == resize_direction_ ? ImGuiCol_Text : ImGuiCol_TextDisabled);
-            draw->AddLine({x, y - offset}, {x - side * offset, y}, color, 1.3f);
-        };
-        for (int side : {-1, 1}) {
-            line(side, 10.f);
-            line(side, 5.f);
-        }
-    }
     ImGui::Render();
     if (io.WantTextInput != keyboard_focused_) {
         keyboard_focused_ = io.WantTextInput;

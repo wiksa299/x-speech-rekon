@@ -14,6 +14,7 @@ int locale_test_engine() {
     const auto* recovery = std::getenv("XSL_TEST_MODEL_RECOVERY");
     const std::string recovery_case = recovery ? recovery : "";
     const char* trace_path = std::getenv("XSL_TEST_MODEL_TRACE");
+    const char* microphone_trace = std::getenv("XSL_TEST_MICROPHONES_TRACE");
     bool first_start = false;
     if (trace_path) {
         first_start = !fs::exists(trace_path);
@@ -122,9 +123,10 @@ int locale_test_engine() {
             } else {
                 emit(response);
             }
-        } else if (type == "microphones")
+        } else if (type == "microphones") {
+            if (microphone_trace) std::ofstream(microphone_trace, std::ios::app) << '\n';
             emit({{"type", type}, {"items", Json::array()}});
-        else if (type == "begin") {
+        } else if (type == "begin") {
             if (cmd.value("microphone_test", false)) {
                 emit({{"type", "capture"}, {"session", cmd.at("session")}, {"capture_ms", 0}, {"level", 0.0}});
             } else {

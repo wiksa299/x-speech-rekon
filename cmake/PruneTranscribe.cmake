@@ -1,6 +1,6 @@
 # Keep Listen's recognizers, the upstream VAD API and Parakeet's linked diarizer.
 function(xsl_prune_transcribe source_dir)
-    set(families parakeet gigaam silero_vad sortformer)
+    set(families parakeet gigaam granite5_ctc silero_vad sortformer)
     set(source_list "${source_dir}/src/CMakeLists.txt")
     set(registry_file "${source_dir}/src/transcribe-arch.cpp")
     set(loader_file "${source_dir}/src/transcribe.cpp")

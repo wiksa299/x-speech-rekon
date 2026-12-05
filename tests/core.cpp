@@ -114,14 +114,15 @@ static void test_download_cleanup(const fs::path& engine, const fs::path& folder
     fs::last_write_time(unrelated, fs::file_time_type::clock::now() - 25h);
     Process process(engine);
     require(process.start(), "start model scanner");
-    const auto scan = [&](uint64_t ticket) {
-        require(process.send({{"type", "scan"}, {"ticket", ticket}, {"path", folder.u8string()},
-                              {"catalog", Json::array({{{"file", "model.gguf"}}})}}), "request model scan");
+    const auto scan = [&](uint64_t ticket, const fs::path& path, bool require_directory, bool success) {
+        require(process.send({{"type", "scan"}, {"ticket", ticket}, {"path", path.u8string()},
+                              {"catalog", Json::array({{{"file", "model.gguf"}}})},
+                              {"require_directory", require_directory}}), "request model scan");
         bool scanned = false;
         wait_for([&] {
             for (const auto& reply : process.receive()) {
                 if (reply.value("type", "") == "scan" && reply.value("ticket", uint64_t{}) == ticket) {
-                    require(reply.at("status") == "ok", "model scan completes successfully");
+                    require(reply.at("status") == (success ? "ok" : "error"), "model scan reports the expected folder status");
                     scanned = true;
                 }
             }
@@ -131,10 +132,10 @@ static void test_download_cleanup(const fs::path& engine, const fs::path& folder
     {
         const FileLock active_transfer(folder / ".xsl-download.lock");
         require(bool(active_transfer), "lock partial file for an active transfer");
-        scan(1);
+        scan(1, folder, true, true);
         require(fs::exists(staging) && fs::exists(previous), "a scan preserves the active staging file");
     }
-    scan(2);
+    scan(2, folder, true, true);
     require(!fs::exists(staging) && !fs::exists(previous), "scan reclaims the two orphan formats");
     require(fs::exists(recent) && fs::exists(unrelated), "scan preserves recent legacy and unrelated partial files");
 
@@ -157,6 +158,16 @@ static void test_download_cleanup(const fs::path& engine, const fs::path& folder
         return downloaded;
     }, "receive download result");
     require(!fs::exists(staging) && fs::file_size(verified) == 3, "retry clears only its temporary file");
+
+    const auto custom = folder / "custom-models";
+    fs::create_directory(custom);
+    scan(4, custom, true, true);
+    fs::remove(custom);
+    scan(5, custom, true, false);
+    scan(6, folder / "new-default-models", false, true);
+    scan(7, verified, false, false);
+    fs::create_directory(custom);
+    scan(8, custom, true, true);
 }
 
 static void test_engine_control_recovery() {
@@ -271,6 +282,70 @@ static void test_cpu_memory_reload() {
     }
 }
 
+static void test_new_model_decoding_settings() {
+    for (const auto* model : {parakeet_ultra_id, gigaam_multilingual_v2_id, granite_multilingual_id}) {
+        std::vector<Json> sent;
+        Broker broker([&](const Json& command) {
+            sent.push_back(command);
+            return true;
+        }, [](const Delivery&) {});
+        const auto now = Clock::now();
+        Settings preference;
+        preference.profile = {model, "Q6_K", "fixture", "/model"};
+        preference.language = "fr-FR";
+        preference.gigaam_language = "en";
+        preference.early = true;
+        preference.stream_profiles_ms[gigaam_multilingual_v2_id] = 640;
+        preference.beam_width = 4;
+        preference.vocabulary_weight = 2.0f;
+        broker.set_settings(preference, now);
+        broker.engine_online(now);
+        const auto generation = sent.back().at("generation").get<uint64_t>();
+        broker.accept({{"type", "state"}, {"state", XSL_MODEL_READY}, {"generation", generation}}, now);
+
+        const bool gigaam = preference.profile.gigaam_multilingual_v2();
+        require(preference.profile.supports_vocabulary(), "new model advertises its vocabulary support");
+        uint64_t session = 0;
+        require(broker.begin_local("/sample.wav", now, session) == XSL_OK, "new model accepts the built-in test");
+        const auto& begin = sent.back();
+        require(begin.at("beam_width") == 1 && begin.at("early") == gigaam && begin.at("stream_ms") == (gigaam ? 640 : 0),
+                "the saved beam and streaming preferences only affect models that support them");
+        require(begin.at("language") == (gigaam ? "en" : "") && begin.at("vocabulary_weight") == 2.0f,
+                "the GigaAM language is independent of the vocabulary weight");
+    }
+
+    std::vector<Json> sent;
+    Broker broker([&](const Json& command) { sent.push_back(command); return true; }, [](const Delivery&) {});
+    const auto now = Clock::now();
+    Settings preference;
+    preference.profile = {gigaam_v4_id, "Q6_K", "fixture", "/model"};
+    preference.stream_profiles_ms[gigaam_v4_id] = 160;
+    preference.beam_width = 3;
+    broker.set_settings(preference, now);
+    broker.engine_online(now);
+    const auto generation = sent.back().at("generation").get<uint64_t>();
+    broker.accept({{"type", "state"}, {"state", XSL_MODEL_READY}, {"generation", generation}}, now);
+
+    auto verify_request = [&](int paths, int context, bool prefer_english) {
+        uint64_t session = 0;
+        require(broker.begin_local("/sample.wav", now, session) == XSL_OK, "GigaAM v4 accepts test");
+        const auto& begin = sent.back();
+        require(begin.at("generation") == generation && begin.at("beam_width") == paths &&
+                begin.at("early") == (context != 0) && begin.at("stream_ms") == context &&
+                begin.at("prefer_english") == prefer_english && begin.at("language") == "",
+                "the next request uses the new recognition settings without reconfiguration or a language hint");
+        broker.accept({{"type", "result"}, {"session", session}, {"status", XSL_NO_AUDIO}}, now);
+    };
+    verify_request(3, 0, false);
+    preference.early = true;
+    preference.gigaam_prefer_english = true;
+    broker.set_settings(preference, now);
+    verify_request(1, 160, true);
+    preference.early = false;
+    broker.set_settings(preference, now);
+    verify_request(3, 0, true);
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--write-preferences")
@@ -279,8 +354,10 @@ int main(int argc, char** argv) {
         Profile vocabulary_profile;
         require(!vocabulary_profile.supports_vocabulary(), "an unknown model has no vocabulary capability");
         vocabulary_profile.id = nemotron_id;
-        require(vocabulary_profile.supports_vocabulary() && !vocabulary_profile.supports_vocabulary_weight() &&
-                !vocabulary_profile.supports_vocabulary(true), "Nemotron has fixed bias after release");
+        require(vocabulary_profile.supports_vocabulary() && vocabulary_profile.supports_vocabulary_weight(),
+                "Nemotron has adjustable vocabulary bias");
+        require(nemotron_supports_chunk(320, 1u << 3) && !nemotron_supports_chunk(160, 1u << 3),
+                "Nemotron advertises only the block sizes present in its GGUF");
         vocabulary_profile.id = parakeet_110m_id;
         require(vocabulary_profile.supports_vocabulary() && vocabulary_profile.supports_vocabulary_weight() &&
                 !vocabulary_profile.streaming(), "Parakeet 110M has adjustable bias and decodes after release");
@@ -296,6 +373,7 @@ int main(int argc, char** argv) {
         test_download_cleanup(argv[1], models);
         test_engine_control_recovery();
         test_cpu_memory_reload();
+        test_new_model_decoding_settings();
         auto now = Clock::time_point{};
         ActivityProgress microphone;
         microphone.requested_at = now;
@@ -527,7 +605,7 @@ int main(int argc, char** argv) {
         broker.set_settings(settings, now);
         const auto three = request(2, XSL_PTT_BEGIN);
         require(three.status == XSL_OK, "begin without lexical bias");
-        require(requests.back().at("terms").empty(),
+        require(requests.back().at("terms").empty() && !requests.back().value("vocabulary_requested", false),
                 "lexical bias switch suppresses terms without changing the registration");
         broker.accept({{"type", "capture"}, {"session", three.session}}, now);
         now += 30s;
@@ -636,8 +714,18 @@ int main(int argc, char** argv) {
         require(hints.request.status == XSL_OK && requests.back().at("terms") == Json::array({"autopilot"}) &&
                 hints.extension == 0xff, "larger ABI v1 payload uses only the base request");
         broker.accept({{"type", "result"}, {"session", hints.request.session}, {"status", XSL_NO_AUDIO}}, now);
+
+        auto streaming_settings = broker.settings();
+        streaming_settings.profile = {nemotron_id, "Q8_0", "revision", "/nemotron-fixture"};
+        streaming_settings.early = true;
+        streaming_settings.stream_profiles_ms[nemotron_id] = 320;
+        broker.set_settings(streaming_settings, now);
+        confirm_configuration();
+        require(request(2, XSL_GET_STATUS).supports_vocabulary, "early decoding supports vocabulary");
         const auto at_stop = request(2, XSL_PTT_BEGIN);
-        require(at_stop.status == XSL_OK, "active take at shutdown");
+        require(at_stop.status == XSL_OK && requests.back().at("early") == true &&
+                requests.back().at("stream_ms") == 320 && requests.back().at("terms") == Json::array({"ready"}),
+                "early decoding carries its block size and subscriber vocabulary");
         const auto before_stop = deliveries.size();
         broker.shutdown();
         require(deliveries.size() == before_stop + 2 &&

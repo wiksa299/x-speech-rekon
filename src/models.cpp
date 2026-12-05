@@ -135,6 +135,20 @@ std::string meta(const gguf_context* context, const char* name) {
         gguf_get_val_str(context, index) : "";
 }
 
+bool granite_multilingual(const gguf_context* context) {
+    constexpr std::string_view languages[] = {"en", "fr", "de", "es", "pt", "it", "ja"};
+    const auto index = gguf_find_key(context, "general.languages");
+    if (meta(context, "tokenizer.ggml.model") != "bpe" || index < 0 ||
+        gguf_get_kv_type(context, index) != GGUF_TYPE_ARRAY || gguf_get_arr_type(context, index) != GGUF_TYPE_STRING ||
+        gguf_get_arr_n(context, index) != std::size(languages)) return false;
+    return std::all_of(std::begin(languages), std::end(languages), [&](std::string_view wanted) {
+        for (size_t i = 0; i < std::size(languages); ++i) {
+            if (wanted == gguf_get_arr_str(context, index, i)) return true;
+        }
+        return false;
+    });
+}
+
 Json inspect(const fs::path& path, const Json& catalog) {
     std::ifstream input(path, std::ios::binary);
     char signature[4];
@@ -157,7 +171,10 @@ Json inspect(const fs::path& path, const Json& catalog) {
     if (architecture == "parakeet" && variant == "tdt-0.6b-v2") id = parakeet_v2_id;
     if (architecture == "parakeet" && variant == "tdt-0.6b-v3") id = parakeet_v3_id;
     if (architecture == "parakeet" && variant == "tdt_ctc-110m") id = parakeet_110m_id;
-    if (architecture == "gigaam" && variant == gigaam_v4_id) id = variant;
+    if (architecture == "parakeet" && variant == "tdt-0.6b-ultra") id = parakeet_ultra_id;
+    if (architecture == "gigaam" && (variant == gigaam_v4_id || variant == gigaam_multilingual_v2_id)) id = variant;
+    if (architecture == "granite_speech5_ctc" && variant == "granite-speech-5.0-470m-turboctc" &&
+        granite_multilingual(gguf)) id = granite_multilingual_id;
     if (architecture == "parakeet" && variant == nemotron_id) id = nemotron_id;
     if (architecture == "parakeet" && variant.empty()) {
         const auto name = meta(gguf, "general.name");
@@ -369,8 +386,8 @@ Json ModelScan::scan(const fs::path& folder, const Json& catalog, const std::ato
     std::error_code ec;
     size_t visited = 0;
     bool omitted = false;
-    const auto options = require_directory ? fs::directory_options::none : fs::directory_options::skip_permission_denied;
-    fs::directory_iterator it(folder, options, ec), end;
+    fs::directory_iterator it(folder, ec), end;
+    if (!require_directory && ec == std::errc::no_such_file_or_directory) ec.clear();
     bool clean_partials = true;
     for (; !ec && it != end && !stop && visited < 2048; it.increment(ec), ++visited) {
         std::error_code item_error;
@@ -411,7 +428,7 @@ Json ModelScan::scan(const fs::path& folder, const Json& catalog, const std::ato
         else omitted = true;
     }
     if (stop || ec) verified_.clear();
-    if (require_directory && ec) throw fs::filesystem_error("Could not scan models folder", folder, ec);
+    if (ec) throw fs::filesystem_error("Could not scan models folder", folder, ec);
     Json visible = Json::array();
     size_t bytes = 0;
     const auto append = [&](Json& items) {

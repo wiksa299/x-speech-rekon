@@ -456,21 +456,7 @@ int main(int argc, char** argv) {
             check_scroll_page();
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--resize-grips") {
-            Window floating([] {}, 365, 400, {}, xplm_WindowDecorationSelfDecorated);
-            floating.enable_resize_grips();
-            floating.set_bounds({895, 934, 1260, 534});
-            auto& host = plugins[0].overlay;
-            const auto id = reinterpret_cast<XPLMWindowID>(&host);
-            host.handleMouseClickFunc(id, 901, 540, xplm_MouseDown, host.refcon);
-            host.handleMouseClickFunc(id, 701, 390, xplm_MouseDrag, host.refcon);
-            host.handleMouseClickFunc(id, 701, 390, xplm_MouseUp, host.refcon);
-            require(floating.bounds() == Window::Bounds{695, 934, 1260, 384}, "left grip expands docked activity window");
-            floating.set_bounds({360, 900, 800, 500});
-            host.handleMouseClickFunc(id, 794, 506, xplm_MouseDown, host.refcon);
-            host.handleMouseClickFunc(id, 914, 406, xplm_MouseDrag, host.refcon);
-            host.handleMouseClickFunc(id, 914, 406, xplm_MouseUp, host.refcon);
-            require(floating.bounds() == Window::Bounds{360, 900, 920, 400}, "right grip shares the top-left anchor");
+        if (argc == 2 && std::string_view(argv[1]) == "--window-fonts") {
             Window headings([&] {
                 const auto& fonts = ImGui::GetIO().Fonts->Fonts;
                 require(fonts.Size == 3 && fonts[0]->FontSize == 16 && fonts[1]->FontSize == 18 &&
@@ -485,7 +471,7 @@ int main(int argc, char** argv) {
             const int before = drawn;
             heading_host.drawWindowFunc(reinterpret_cast<XPLMWindowID>(&heading_host), heading_host.refcon);
             require(drawn > before, "section headings render");
-            std::cout << "Activity resize grips and section headings passed\n";
+            std::cout << "Window fonts and section headings passed\n";
             return 0;
         }
         const auto root = fs::temp_directory_path() / ("xsl-native-" + std::to_string(
@@ -529,10 +515,21 @@ int main(int argc, char** argv) {
                     stale.at("status") == XSL_MODEL_UNAVAILABLE, "invalid generation cannot start capture");
             require(helper.send({{"type", "begin"}, {"session", 1}, {"microphone_test", true}, {"injection", argv[3]}}),
                     "start guided test while inference blocked");
-            auto result = next();
-            if (result.at("type") == "capture") result = next();
+            const auto guided = next();
+            require(guided.at("type") == "capture" && guided.at("session") == 1 &&
+                    guided.at("first_audio_ns").get<int64_t>() > 0 &&
+                    guided.at("level").get<float>() > 0 && guided.at("capture_ms").get<unsigned>() > 0,
+                    "guided capture publishes live microphone measurements");
+            const auto result = next();
             require(result.at("type") == "result" && result.at("status") == XSL_OK &&
                     result.at("microphone_test") == true, "guided audio completes before model unblocks");
+            require(helper.send({{"type", "begin"}, {"session", 2}, {"generation", 1}, {"injection", argv[3]}}),
+                    "start an external capture while inference is blocked");
+            const auto external = next();
+            require(external.at("type") == "capture" && external.at("session") == 2 &&
+                    external.at("first_audio_ns").get<int64_t>() > 0 && !external.contains("level"),
+                    "external capture confirms the first block without measuring a level");
+            require(helper.send({{"type", "cancel"}, {"session", 2}}), "cancel the external capture");
             require(helper.send({{"type", "identify"}, {"ticket", 1}, {"path", fifo.string()},
                                  {"catalog", Json::array()}}) &&
                     helper.send({{"type", "memory"}, {"ticket", 2}}) && next().at("type") == "memory",
@@ -741,7 +738,7 @@ int main(int argc, char** argv) {
             wait([] { return read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_READY; }, "original model ready");
             draw(1);
             draw(1);
-            click(80, 528); // Use this model, below the CPU memory selector.
+            click(80, 498); // Use this model, below the collapsed model details.
             wait([&] { return read_trace().find("\nreplacement.gguf\n") != std::string::npos; }, "replacement identification requested");
             require(provider_request(XSL_SUBSCRIBE).status == XSL_OK, "subscribe to recognition");
             const auto take = provider_request();
@@ -803,11 +800,15 @@ int main(int argc, char** argv) {
             std::ofstream(dir / "it.json") << R"({"settings":"Impostazioni","show_diagnostic":"Apri diagnostica"})";
 
             const auto audit_trace = root / "scratch.txt";
+            const auto microphone_trace = root / "microphones.txt";
             if (audit_test) {
                 std::ofstream(root / "x-speech-listen.json") <<
                     R"({"microphone":42,"beam_width":3,"sidetone":true,"idle_minutes":19})";
                 require(setenv("XSL_TEST_SCRATCH_TRACE", audit_trace.c_str(), 1) == 0 &&
                         setenv("XSL_TEST_EXIT_AFTER_RESULT", "1", 1) == 0, "transport fixture settings");
+            } else {
+                require(setenv("XSL_TEST_MICROPHONES_TRACE", microphone_trace.c_str(), 1) == 0,
+                        "microphone refresh fixture");
             }
             load(1, argv[1], root / "64/lin.xpl");
             load(2, argv[2], root / "diagnostic/64/lin.xpl");
@@ -887,9 +888,15 @@ int main(int argc, char** argv) {
                         "a malformed microphone preference leaves other settings intact");
                 return 0;
             }
+            draw(1); // Open Settings.
+            click(125, 28); // Enter Microphone.
+            click(625, 116); // Refresh devices manually.
+            click(42, 28); // Return to Settings.
             const auto session = provider_request();
             require(session.status == XSL_OK, "PTT accepted");
             until([&] { return captured_session == session.session; }, "capture started");
+            require(fs::file_size(microphone_trace) == 2,
+                    "opening Settings and Microphone shares one scan, and the refresh button starts another");
             language = xplm_Language_Italian;
             draw(1);
             draw(2);
@@ -898,9 +905,9 @@ int main(int argc, char** argv) {
             settings_window.bottom = settings_window.top - 1800;
             draw(1);
             draw(1);
-            click(80, 1064);
+            click(80, 1034);
             draw(1);
-            click(100, 1201); // Français in the expanded interface-language selector.
+            click(100, 1171); // Français in the expanded interface-language selector.
             require(menu_labels[1] == "Réglages" && menu_labels[2] == "Afficher le diagnostic", "manual override reaches both plugins");
             language = xplm_Language_English;
             draw(1);
@@ -1065,7 +1072,7 @@ int main(int argc, char** argv) {
             pid_t tool = 0;
             Clock::time_point cancelled;
             {
-                ClipboardTask task(fs::path{});
+                ClipboardTask task;
                 require(task.start(text), "start a blocked clipboard operation");
                 const auto deadline = Clock::now() + 1s;
                 do {
@@ -1184,7 +1191,7 @@ int main(int argc, char** argv) {
         provider_window.right = default_right;
         provider_window.bottom = provider_window.top - 838;
         click(48, 28);
-        constexpr int folder_field_y = 704;
+        constexpr int folder_field_y = 674;
         click(100, folder_field_y); // Models folder text field.
         draw(1);
         const auto window_id = reinterpret_cast<XPLMWindowID>(&provider_window);
@@ -1234,7 +1241,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(10ms);
         } while (Clock::now() < copy_field_deadline);
         require(copied_path == model_folder.u8string(), "folder clipboard preserves Unicode and ignores a paste after focus loss");
-        click(52, 776); // Apply is below the active path shown while editing.
+        click(52, 746); // Apply is below the active path shown while editing.
         draw(1);
         require(!keyboard_window, "applying models folder releases keyboard focus");
         const auto wait_for_folder = [&](const fs::path& expected) {
@@ -1248,7 +1255,7 @@ int main(int argc, char** argv) {
             require(false, "models folder preference saved");
         };
         wait_for_folder(model_folder);
-        click(201, 746); // Use default on Linux, where Browse is absent.
+        click(201, 716); // Use default on Linux, where Browse is absent.
         wait_for_folder(root / "models");
 
         click(180, 111); // Suspend.

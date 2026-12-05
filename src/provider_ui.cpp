@@ -77,9 +77,10 @@ void Provider::settings_label(const char* key, const char* hint) {
     if (hint) setting_tooltip(hint);
 }
 
-bool Provider::begin_paired_fields(const char* id) {
+bool Provider::begin_paired_fields(const char* id, float column_gap) {
     if (ImGui::GetContentRegionAvail().x < paired_fields_min_width) return false;
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {ImGui::GetStyle().CellPadding.x, control_label_gap * .5f});
+    const auto padding = column_gap > 0.f ? column_gap * .5f : ImGui::GetStyle().CellPadding.x;
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {padding, control_label_gap * .5f});
     if (ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) return true;
     ImGui::PopStyleVar();
     return false;
@@ -130,7 +131,7 @@ void Provider::draw() {
             ImGui::EndTabItem();
         }
         if (begin_settings_tab(ui_label("microphone"))) {
-            if (!microphone_page_active_ && broker_.ready()) engine_.send({{"type", "microphones"}});
+            if (!microphone_page_active_) refresh_microphones();
             microphone_page_active_ = true;
             draw_page("microphone-scroll", &Provider::draw_microphone_page);
             ImGui::EndTabItem();

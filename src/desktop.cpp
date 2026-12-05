@@ -28,8 +28,6 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
-#else
-extern char** environ;
 #endif
 #endif
 

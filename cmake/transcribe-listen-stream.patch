@@ -1,0 +1,1181 @@
+diff --git a/include/transcribe/listen.h b/include/transcribe/listen.h
+--- a/include/transcribe/listen.h
++++ b/include/transcribe/listen.h
+@@ -16,9 +16,24 @@
+     int32_t               beam_width;
+     /* -1 uses the model default, 0 disables vocabulary bias, 0 < x <= 4 sets its strength. */
+     float                 vocabulary_boost;
++    /* GigaAM v4 only. Penalize Cyrillic tokens while ranking speech. */
++    bool                  prefer_latin;
+ };
+ 
+ TRANSCRIBE_API void transcribe_listen_decode_params_init(struct transcribe_listen_decode_params * params);
++
++/* XSLS: context in milliseconds and phrase bias for an incremental session.
++ * Set transcribe_stream_params::family to &options.ext. Context 0 uses the model default. */
++#define TRANSCRIBE_EXT_KIND_LISTEN_STREAM 0x534C5358u
++struct transcribe_listen_stream_params {
++    struct transcribe_ext ext;
++    int32_t               context_ms;
++    float                 vocabulary_boost;
++    bool                  prefer_latin;
++};
++
++/* Bit R denotes a supported (R + 1) * 80 ms block on Nemotron. */
++TRANSCRIBE_API uint32_t transcribe_listen_nemotron_chunk_mask(const struct transcribe_model * model);
+ 
+ /* Load normally, optionally retaining compatible Conformer pointwise weights in F16 on CPU. */
+ TRANSCRIBE_API transcribe_status transcribe_listen_model_load_file(
+@@ -31,7 +46,7 @@
+ /* Bytes in the loaded model's weight buffers associated with its GPU. */
+ TRANSCRIBE_API uint64_t transcribe_listen_gpu_weight_bytes(const struct transcribe_model * model);
+ 
+-/* Whether any terms from the last one-shot request were used by the decoder. */
++/* Whether any terms from the last request were used by the decoder. */
+ TRANSCRIBE_API bool transcribe_listen_vocabulary_applied(const struct transcribe_session * session);
+ 
+ #ifdef __cplusplus
+diff --git a/src/arch/parakeet/model.cpp b/src/arch/parakeet/model.cpp
+--- a/src/arch/parakeet/model.cpp
++++ b/src/arch/parakeet/model.cpp
+@@ -3046,10 +3046,11 @@
+     pc->stream_caches.chunk_step += 1;
+ 
+     // Run streaming RNN-T decoder on the new encoder frames.
++    const auto * boost = pc->listen_vocabulary_applied ? &pc->boost : nullptr;
+     if (const transcribe_status st = decode_rnnt_greedy_streaming(
+             pm->host_decoder, pc->enc_host.data(), T_q_new, d_enc, pc->stream_dec_state.lstm_state,
+             pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset), pc->n_threads,
+-            pc->raw_tokens);
++            pc->raw_tokens, boost, &pc->stream_phrase_state);
+         st != TRANSCRIBE_OK) {
+         return st;
+     }
+@@ -3637,14 +3638,26 @@
+     int chosen_left  = pm->hparams.enc_att_context_left;
+ 
+     const transcribe_ext * family = stream_params != nullptr ? stream_params->family : nullptr;
+-    if (const transcribe_status st = transcribe_ext_check(family, TRANSCRIBE_EXT_KIND_PARAKEET_STREAM,
+-                                                          sizeof(struct transcribe_parakeet_stream_ext));
+-        st != TRANSCRIBE_OK) {
+-        return st;
++    int requested = -1;
++    if (family && family->kind == TRANSCRIBE_EXT_KIND_LISTEN_STREAM) {
++        if (family->size < sizeof(transcribe_listen_stream_params)) return TRANSCRIBE_ERR_INVALID_ARG;
++        const auto & options = *reinterpret_cast<const transcribe_listen_stream_params *>(family);
++        if (!std::isfinite(options.vocabulary_boost) ||
++            (options.vocabulary_boost != -1.0f &&
++             (options.vocabulary_boost < 0.0f || options.vocabulary_boost > 4.0f)) ||
++            options.context_ms < 0 || options.context_ms % 80 != 0) {
++            return TRANSCRIBE_ERR_INVALID_ARG;
++        }
++        if (options.context_ms) requested = options.context_ms / 80 - 1;
++    } else {
++        if (const transcribe_status st = transcribe_ext_check(family, TRANSCRIBE_EXT_KIND_PARAKEET_STREAM,
++                                                              sizeof(struct transcribe_parakeet_stream_ext));
++            st != TRANSCRIBE_OK) {
++            return st;
++        }
++        if (family) requested = reinterpret_cast<const transcribe_parakeet_stream_ext *>(family)->att_context_right;
+     }
+     if (family != nullptr) {
+-        const auto * px        = reinterpret_cast<const transcribe_parakeet_stream_ext *>(family);
+-        const int    requested = px->att_context_right;
+         if (requested < -1) {
+             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                     "parakeet: att_context_right=%d is invalid; "
+@@ -3747,9 +3760,9 @@
+ 
+     pc->stream_audio_input_samples = 0;
+ 
+-    // Vocabulary biasing is wired into the offline decoders only; say so
+-    // rather than drop the terms silently.
+-    if (run_params->n_vocabulary > 0) {
++    pc->listen_vocabulary_applied = false;
++    pc->stream_phrase_state = PhraseBoost::root;
++    if (is_chunked_with_rc && run_params->n_vocabulary > 0) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                 "parakeet: vocabulary terms are not applied on the streaming API yet; ignoring %d term(s) "
+                 "(use transcribe_run)",
+@@ -3817,6 +3830,14 @@
+                              // clear_result doesn't touch it, so reset here
+                              // or a back-to-back stream_begin carries tokens.
+     pc->stream_run_params = *run_params;
++    transcribe_listen_decode_params decode{};
++    transcribe_listen_decode_params_init(&decode);
++    if (stream_params && stream_params->family && stream_params->family->kind == TRANSCRIBE_EXT_KIND_LISTEN_STREAM)
++        decode.vocabulary_boost =
++            reinterpret_cast<const transcribe_listen_stream_params *>(stream_params->family)->vocabulary_boost;
++    auto vocabulary = *run_params;
++    vocabulary.family = &decode.ext;
++    vocabulary_boost(pc, pm, &vocabulary);
+ 
+     // Multitalker is a transcribe_run concern for now: the incremental
+     // streaming API keeps the shipped single-speaker semantics even on a
+@@ -4238,6 +4259,8 @@
+     auto * pc = static_cast<ParakeetSession *>(session);
+     pc->stream_pcm_buffer.clear();  // keep the allocation
+     pc->stream_audio_input_samples = 0;
++    pc->listen_vocabulary_applied = false;
++    pc->stream_phrase_state = PhraseBoost::root;
+ }
+ 
+ transcribe_status run_validate(const transcribe_session * session, const transcribe_run_params * params) {
+@@ -4261,7 +4284,7 @@
+     const auto * pm = static_cast<const ParakeetModel *>(model);
+     switch (pm->hparams.enc_att_context_style) {
+         case ParakeetHParams::AttContextStyle::ChunkedLimited:
+-            return kind == TRANSCRIBE_EXT_KIND_PARAKEET_STREAM;
++            return kind == TRANSCRIBE_EXT_KIND_PARAKEET_STREAM || kind == TRANSCRIBE_EXT_KIND_LISTEN_STREAM;
+         case ParakeetHParams::AttContextStyle::ChunkedLimitedWithRc:
+             return kind == TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM;
+         case ParakeetHParams::AttContextStyle::Regular:
+@@ -4292,6 +4315,18 @@
+ }  // namespace transcribe::parakeet
+ 
+ // ---------------------------------------------------------------------------
++extern "C" uint32_t transcribe_listen_nemotron_chunk_mask(const transcribe_model * model) {
++    using namespace transcribe::parakeet;
++    if (!model || model->arch != &arch || !model->caps.supports_streaming) return 0;
++    const auto & params = static_cast<const ParakeetModel *>(model)->hparams;
++    if (params.enc_att_context_style != ParakeetHParams::AttContextStyle::ChunkedLimited) return 0;
++    uint32_t mask = 0;
++    for (const auto & context : params.enc_att_context_size_choices) {
++        if (context.second >= 0 && context.second < 32) mask |= uint32_t{1} << context.second;
++    }
++    return mask;
++}
++
+ // Public parakeet extension init functions (global scope, C linkage).
+ // Defined here so transcribe.cpp stays family-agnostic; each stamps the
+ // transcribe_ext header (size + kind) and the field defaults.
+diff --git a/src/arch/parakeet/parakeet.h b/src/arch/parakeet/parakeet.h
+--- a/src/arch/parakeet/parakeet.h
++++ b/src/arch/parakeet/parakeet.h
+@@ -369,6 +369,7 @@
+     // an utterance, freed in the dtor.
+     ParakeetStreamingCaches       stream_caches;
+     ParakeetStreamingDecoderState stream_dec_state;
++    int stream_phrase_state = 0;
+     ParakeetStreamingGraph        stream_graph;
+ 
+     // ---- Buffered streaming state (parakeet-unified-en-0.6b) ----
+diff --git a/src/arch/parakeet/decoder.cpp b/src/arch/parakeet/decoder.cpp
+--- a/src/arch/parakeet/decoder.cpp
++++ b/src/arch/parakeet/decoder.cpp
+@@ -1723,7 +1723,9 @@
+                                                int &                      last_token_io,
+                                                int                        frame_offset,
+                                                int                        n_threads,
+-                                               std::vector<TdtToken> &    out_tokens) {
++                                               std::vector<TdtToken> &    out_tokens,
++                                               const transcribe::PhraseBoost * boost,
++                                               int *                          phrase_state) {
+     if (enc_out == nullptr || T_enc_new <= 0 || d_enc <= 0) {
+         return TRANSCRIBE_ERR_INVALID_ARG;
+     }
+@@ -1795,6 +1797,8 @@
+     std::vector<float> scratch_probs;
+     std::vector<float> logits;
+ 
++    int phrase = phrase_state ? *phrase_state : PhraseBoost::root;
++    std::vector<float> boosted;
+     int last_token  = last_token_io;
+     int step        = 0;
+     int new_symbols = 0;
+@@ -1824,7 +1828,7 @@
+         }
+ 
+         const float * token_logits = logits.data();
+-        const int     pred_token   = argmax_range(token_logits, n_token_cls);
++        const int pred_token = biased_argmax(token_logits, n_token_cls, blank_id, boost, phrase, boosted);
+ 
+         const bool is_blank = (pred_token == blank_id);
+         if (is_blank) {
+@@ -1839,6 +1843,7 @@
+             tok.duration_frames = 1;
+             out_tokens.push_back(tok);
+ 
++            if (boost) phrase = boost->next(phrase, pred_token);
+             last_token = pred_token;
+             std::swap(state, next_state);
+             predictor_dirty = true;
+@@ -1860,6 +1865,7 @@
+     // non-blank state (the predictor's "current" since the last emit).
+     state_io      = std::move(state);
+     last_token_io = last_token;
++    if (phrase_state) *phrase_state = phrase;
+     return TRANSCRIBE_OK;
+ }
+ 
+diff --git a/src/arch/parakeet/decoder.h b/src/arch/parakeet/decoder.h
+--- a/src/arch/parakeet/decoder.h
++++ b/src/arch/parakeet/decoder.h
+@@ -270,7 +270,9 @@
+                                                int &                      last_token_io,
+                                                int                        frame_offset,
+                                                int                        n_threads,
+-                                               std::vector<TdtToken> &    out_tokens);
++                                               std::vector<TdtToken> &    out_tokens,
++                                               const transcribe::PhraseBoost * boost = nullptr,
++                                               int *                          phrase_state = nullptr);
+ 
+ // Run CTC greedy decode end-to-end. Per-frame: logits = W @ enc[t] + b,
+ // argmax; collapse rule "drop adjacent duplicates, then drop blanks"
+diff --git a/src/arch/gigaam/gigaam.h b/src/arch/gigaam/gigaam.h
+--- a/src/arch/gigaam/gigaam.h
++++ b/src/arch/gigaam/gigaam.h
+@@ -10,6 +10,7 @@
+ #pragma once
+ 
+ #include "decoder.h"
++#include "transcribe-phrase-boost.h"
+ #include "mel.h"
+ #include "transcribe-backend.h"
+ #include "transcribe-load-common.h"
+@@ -42,6 +43,7 @@
+ // data buffer plus the host decoder mirror for the RNN-T/CTC greedy loop.
+ struct GigaamModel final : public transcribe_model {
+     Tokenizer      tok;
++    std::vector<uint8_t> cyrillic_tokens;
+     GigaamHParams  hparams;
+     GigaamWeights  weights;
+     ggml_context * ctx_meta = nullptr;
+@@ -73,6 +75,18 @@
+     std::vector<float> mel_win;  // windowed encode: one window's mel slice
+     std::vector<float> enc_host;
+ 
++    struct StreamingState {
++        int chunk_mel = 0;
++        int language_slot = 0;
++        bool prefer_latin = false;
++        size_t samples_processed = 0;
++        std::vector<float> pcm;
++        std::vector<std::vector<float>> encoder_history;
++        RnntStreamState decoder;
++        PhraseBoost vocabulary;
++        std::vector<int> tokens, frames;
++    } stream;
++
+     GigaamSession() = default;
+     ~GigaamSession() override;
+     void on_scratch_released() noexcept override;
+diff --git a/src/arch/gigaam/model.cpp b/src/arch/gigaam/model.cpp
+--- a/src/arch/gigaam/model.cpp
++++ b/src/arch/gigaam/model.cpp
+@@ -23,6 +23,7 @@
+ #include "transcribe-meta.h"
+ #include "transcribe-phrase-boost.h"
+ #include "transcribe-prompting.h"
++#include "transcribe-unicode.h"
+ #include "weights.h"
+ 
+ #include <algorithm>
+@@ -131,9 +132,27 @@
+         m->caps.supports_language_detect = false;
+     }
+ 
++    const bool v4 = m->variant == "gigaam-v4-e2e-rnnt";
+     set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY,
+-                m->variant == "gigaam-v4-e2e-rnnt" && m->hparams.head_kind == HeadKind::RNNT &&
+-                m->tok.model_type() == "bpe");
++                (v4 || m->variant == "gigaam-multilingual-v2-e2e-rnnt") &&
++                m->hparams.head_kind == HeadKind::RNNT && m->tok.model_type() == "bpe");
++    if (v4 && m->hparams.head_kind == HeadKind::RNNT) {
++        const int blank = m->hparams.joint_n_classes - 1;
++        m->cyrillic_tokens.resize(static_cast<size_t>(blank));
++        for (int id = 0; id < blank; ++id) {
++            if (m->tok.is_control(id) || m->tok.is_unknown(id)) continue;
++            const auto codepoints = unicode::cpts_from_utf8(m->tok.token(id));
++            m->cyrillic_tokens[static_cast<size_t>(id)] = std::any_of(codepoints.begin(), codepoints.end(), [](uint32_t cp) {
++                return (cp >= 0x0400 && cp <= 0x052f) || (cp >= 0x2de0 && cp <= 0x2dff) ||
++                       (cp >= 0xa640 && cp <= 0xa69f);
++            });
++        }
++    }
++
++    m->caps.supports_streaming = (v4 || m->variant == "gigaam-multilingual-v2-e2e-rnnt") &&
++        m->hparams.head_kind == HeadKind::RNNT && m->hparams.encoder_kind == EncoderKind::Zapformer &&
++        m->hparams.zap_causal_frontend && m->hparams.enc_subsampling_factor == 4 &&
++        m->hparams.zap_max_downsampling <= 4 && m->hparams.fe_hop_length == 160;
+ 
+     // Long audio is windowed internally (plan_windows): no practical limit.
+     m->caps.max_audio_ms = 0;
+@@ -536,6 +555,9 @@
+     boost.build(phrases, weight);
+     return boost;
+ }
++
++transcribe_status publish_tokens(GigaamSession * gc, const GigaamModel * gm, const std::vector<int> & tokens,
++                                  const std::vector<int> & frames, const std::vector<RnntHypothesis> & hypotheses);
+ 
+ // Host-side RNN-T / CTC greedy decode of one utterance's encoder slice,
+ // publishing the transcript into the session scratch slot (full_text /
+@@ -554,7 +576,8 @@
+                                       int             d_enc,
+                                       int             utt_index,
+                                       const PhraseBoost * bias = nullptr,
+-                                      int width = 1) {
++                                      int width = 1,
++                                      const uint8_t * cyrillic = nullptr) {
+     const int64_t t_dec_start = ggml_time_us();
+ 
+     // Per-utterance encoder-output dump (single-shot == reference; batched ==
+@@ -575,14 +598,14 @@
+     std::vector<RnntHypothesis> hypotheses;
+     if (width > 1) {
+         if (auto st = decode_rnnt_beam(*gc, gm->host_decoder, gm->hparams, encoded, T_enc,
+-                                       gm->hparams.rnnt_max_symbols, width, bias, hypotheses); st != TRANSCRIBE_OK) {
++                                       gm->hparams.rnnt_max_symbols, width, bias, hypotheses, cyrillic); st != TRANSCRIBE_OK) {
+             return st;
+         }
+         tokens = std::move(hypotheses.front().tokens);
+         frames = std::move(hypotheses.front().frames);
+     } else if (gm->hparams.head_kind == HeadKind::RNNT) {
+         if (auto st = decode_rnnt_greedy(gm->host_decoder, gm->hparams, encoded, T_enc, gm->hparams.rnnt_max_symbols,
+-                                         tokens, frames, bias);
++                                         tokens, frames, bias, cyrillic);
+             st != TRANSCRIBE_OK) {
+             return st;
+         }
+@@ -593,7 +616,11 @@
+         }
+     }
+     gc->t_decode_us = ggml_time_us() - t_dec_start;
+-
++    return publish_tokens(gc, gm, tokens, frames, hypotheses);
++}
++
++transcribe_status publish_tokens(GigaamSession * gc, const GigaamModel * gm, const std::vector<int> & tokens,
++                                  const std::vector<int> & frames, const std::vector<RnntHypothesis> & hypotheses) {
+     std::string text = gm->tok.decode(tokens.data(), static_cast<int>(tokens.size()));
+     gc->raw_text     = text;  // pre-trim decode, via transcribe_raw_text
+     // SentencePiece convention: the first token's leading ▁ is stripped on
+@@ -703,6 +730,8 @@
+     const auto * bias = gc->listen_vocabulary_applied ? &boost : nullptr;
+     const auto * options = listen_decode_params(params);
+     const int width = options ? options->beam_width : 1;
++    const auto * cyrillic = options && options->prefer_latin && !gm->cyrillic_tokens.empty()
++        ? gm->cyrillic_tokens.data() : nullptr;
+ 
+     // Audio that fits one window runs single-shot. Longer audio is encoded
+     // window by window (plan_windows); each window's kept frames are
+@@ -732,7 +761,7 @@
+                                              static_cast<long long>(gc->enc_host.size()), enc_shape, 2,
+                                              "decoder.rnnt.encoded");
+         }
+-        return decode_and_populate(gc, gm, gc->enc_host.data(), T_enc, D, /*utt_index=*/-1, bias, width);
++        return decode_and_populate(gc, gm, gc->enc_host.data(), T_enc, D, /*utt_index=*/-1, bias, width, cyrillic);
+     }
+ 
+     const int64_t      t_enc_start = ggml_time_us();
+@@ -784,7 +813,7 @@
+     gc->t_encode_us = ggml_time_us() - t_enc_start;
+     gc->enc_host    = std::move(stitched);
+ 
+-    return decode_and_populate(gc, gm, gc->enc_host.data(), T_total, D, /*utt_index=*/-1, bias, width);
++    return decode_and_populate(gc, gm, gc->enc_host.data(), T_total, D, /*utt_index=*/-1, bias, width, cyrillic);
+ }
+ 
+ // Offline batch (transcribe_run_batch): B utterances through ONE Conformer
+@@ -1037,8 +1066,172 @@
+     return validate_listen_decode(params, supports_beam, has_feature(model, TRANSCRIBE_FEATURE_VOCABULARY));
+ }
+ 
+-bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
+-    return slot == TRANSCRIBE_EXT_SLOT_RUN && kind == TRANSCRIBE_EXT_KIND_LISTEN_DECODE;
++const transcribe_listen_stream_params * stream_options(const transcribe_stream_params * params) {
++    return params && params->family
++        ? reinterpret_cast<const transcribe_listen_stream_params *>(params->family) : nullptr;
++}
++
++transcribe_status stream_validate(const transcribe_session * session, const transcribe_run_params *,
++                                  const transcribe_stream_params * params) {
++    if (!session->model->caps.supports_streaming) return TRANSCRIBE_ERR_NOT_IMPLEMENTED;
++    const auto * ext = params ? params->family : nullptr;
++    if (const auto status = transcribe_ext_check(ext, TRANSCRIBE_EXT_KIND_LISTEN_STREAM,
++                                               sizeof(transcribe_listen_stream_params)); status != TRANSCRIBE_OK) {
++        return status;
++    }
++    if (const auto * options = stream_options(params)) {
++        const auto duration = options->context_ms;
++        if (duration != 0 && duration != 160 && duration != 320 && duration != 640)
++            return TRANSCRIBE_ERR_INVALID_ARG;
++        const auto weight = options->vocabulary_boost;
++        if (!std::isfinite(weight) || (weight != -1.0f && (weight < 0.0f || weight > 4.0f)))
++            return TRANSCRIBE_ERR_INVALID_ARG;
++    }
++    return TRANSCRIBE_OK;
++}
++
++transcribe_status stream_begin(transcribe_session * session, const transcribe_run_params * run_params,
++                               const transcribe_stream_params * params) {
++    auto * gc = static_cast<GigaamSession *>(session);
++    const auto * gm = static_cast<const GigaamModel *>(gc->model);
++    gc->stream = {};
++    auto & stream = gc->stream;
++    const auto * options = stream_options(params);
++    const int duration = options && options->context_ms ? options->context_ms : 320;
++    stream.chunk_mel = duration / 10;
++    const auto & codes = gm->hparams.language_codes;
++    if (!codes.empty() && run_params->language && std::strcmp(run_params->language, "auto") != 0) {
++        const auto it = std::find(codes.begin(), codes.end(), run_params->language);
++        if (it == codes.end()) return TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE;
++        stream.language_slot = static_cast<int>(it - codes.begin()) + 1;
++    }
++    transcribe_listen_decode_params decode{};
++    transcribe_listen_decode_params_init(&decode);
++    if (options) decode.vocabulary_boost = options->vocabulary_boost;
++    auto vocabulary = *run_params;
++    vocabulary.family = &decode.ext;
++    stream.vocabulary = build_vocabulary_boost(*gm, &vocabulary);
++    gc->listen_vocabulary_applied = !stream.vocabulary.empty();
++    stream.prefer_latin = options && options->prefer_latin && !gm->cyrillic_tokens.empty();
++    return TRANSCRIBE_OK;
++}
++
++transcribe_status encode_stream_chunk(GigaamSession * gc, GigaamModel * gm, const float * pcm, size_t pcm_size) {
++    auto & stream = gc->stream;
++    int mel_frames = 0;
++    const auto t_mel = ggml_time_us();
++    if (const auto st = gm->mel.compute(pcm, pcm_size, gc->mel_buf, mel_frames, gc->n_threads);
++        st != TRANSCRIBE_OK) return st;
++    gc->t_mel_us += ggml_time_us() - t_mel;
++    if (mel_frames == 0) return TRANSCRIBE_OK;
++    const int padded = stream.chunk_mel;
++    if (mel_frames > padded) return TRANSCRIBE_ERR_INVALID_ARG;
++    const float * mel = gc->mel_buf.data();
++    if (mel_frames < padded) {
++        const int channels = gm->hparams.fe_num_mels;
++        gc->mel_win.assign(static_cast<size_t>(channels) * padded, 0.0f);
++        for (int channel = 0; channel < channels; ++channel) {
++            std::copy_n(mel + static_cast<size_t>(channel) * mel_frames, mel_frames,
++                        gc->mel_win.data() + static_cast<size_t>(channel) * padded);
++        }
++        mel = gc->mel_win.data();
++    }
++    if (const auto st = reset_compute_ctx(gc); st != TRANSCRIBE_OK) return st;
++    ZapStreamBuild state{};
++    state.valid_mel = mel_frames;
++    state.previous_frames = stream.decoder.frame_offset;
++    const auto t_encode = ggml_time_us();
++    auto eb = build_encoder_graph(gc->compute_ctx, gm->weights, gm->hparams, padded, GGML_TYPE_F32,
++                                  gm->backend.c_str(), 1, false, &state);
++    if (!eb.out || !eb.graph) return TRANSCRIBE_ERR_BACKEND;
++    if (const auto st = alloc_encoder_graph(gc, gm, eb.graph); st != TRANSCRIBE_OK) return st;
++    ggml_backend_tensor_set(eb.mel_in, mel, 0, ggml_nbytes(eb.mel_in));
++    if (eb.zap_language_in)
++        ggml_backend_tensor_set(eb.zap_language_in, &stream.language_slot, 0, sizeof(stream.language_slot));
++    fill_zapformer_rope_tables(eb, gm->hparams);
++    for (const auto & input : state.inputs)
++        ggml_backend_tensor_set(input.tensor, input.values.data(), 0, ggml_nbytes(input.tensor));
++    stream.encoder_history.resize(state.caches.size());
++    for (size_t i = 0; i < state.caches.size(); ++i) {
++        const auto & cache = state.caches[i];
++        auto & storage = stream.encoder_history[i];
++        storage.resize(static_cast<size_t>(ggml_nelements(cache.input)));
++        ggml_backend_tensor_set(cache.input, storage.data(), 0, ggml_nbytes(cache.input));
++    }
++    if (ggml_backend_sched_graph_compute(gc->sched, eb.graph) != GGML_STATUS_SUCCESS) return TRANSCRIBE_ERR_BACKEND;
++    for (size_t i = 0; i < state.caches.size(); ++i) {
++        auto * output = state.caches[i].output;
++        ggml_backend_tensor_get(output, stream.encoder_history[i].data(), 0, ggml_nbytes(output));
++    }
++    auto * encoded = eb.dumps.rnnt_encoded;
++    const int frames = enc_frames_for_mel(mel_frames);
++    gc->enc_host.resize(static_cast<size_t>(encoded->ne[0]) * frames);
++    ggml_backend_tensor_get(encoded, gc->enc_host.data(), 0, gc->enc_host.size() * sizeof(float));
++    gc->t_encode_us += ggml_time_us() - t_encode;
++    const auto t_decode = ggml_time_us();
++    const auto * bias = stream.vocabulary.empty() ? nullptr : &stream.vocabulary;
++    const auto * cyrillic = stream.prefer_latin ? gm->cyrillic_tokens.data() : nullptr;
++    const auto status = decode_rnnt_greedy(gm->host_decoder, gm->hparams, gc->enc_host.data(), frames,
++        gm->hparams.rnnt_max_symbols, stream.tokens, stream.frames, bias, cyrillic, &stream.decoder);
++    gc->t_decode_us += ggml_time_us() - t_decode;
++    return status;
++}
++
++transcribe_status stream_feed(transcribe_session * session, const float * pcm, int count,
++                              transcribe_stream_update * update) {
++    auto * gc = static_cast<GigaamSession *>(session);
++    auto * gm = static_cast<GigaamModel *>(gc->model);
++    auto & stream = gc->stream;
++    const size_t previous = stream.tokens.size();
++    if (count > 0) stream.pcm.insert(stream.pcm.end(), pcm, pcm + count);
++    const size_t hop = static_cast<size_t>(gm->mel.hop_length);
++    const size_t step = static_cast<size_t>(stream.chunk_mel) * hop;
++    const size_t required = step - hop + gm->mel.win_length;
++    size_t consumed = 0;
++    while (stream.pcm.size() - consumed >= required) {
++        if (gc->poll_abort()) return TRANSCRIBE_ERR_ABORTED;
++        if (const auto st = encode_stream_chunk(gc, gm, stream.pcm.data() + consumed, required);
++            st != TRANSCRIBE_OK) return st;
++        consumed += step;
++    }
++    stream.samples_processed += consumed;
++    stream.pcm.erase(stream.pcm.begin(), stream.pcm.begin() + consumed);
++    if (stream.tokens.size() != previous) publish_tokens(gc, gm, stream.tokens, stream.frames, {});
++    if (update) {
++        update->result_changed = stream.tokens.size() != previous;
++        update->audio_committed_ms = static_cast<int64_t>(stream.samples_processed) * 1000 / gm->caps.native_sample_rate;
++    }
++    return TRANSCRIBE_OK;
++}
++
++transcribe_status stream_finalize(transcribe_session * session, transcribe_stream_update * update) {
++    auto * gc = static_cast<GigaamSession *>(session);
++    auto * gm = static_cast<GigaamModel *>(gc->model);
++    auto & stream = gc->stream;
++    if (gc->poll_abort()) return TRANSCRIBE_ERR_ABORTED;
++    if (gm->mel.n_frames_for(stream.pcm.size()) > 0) {
++        if (const auto st = encode_stream_chunk(gc, gm, stream.pcm.data(), stream.pcm.size());
++            st != TRANSCRIBE_OK) return st;
++    }
++    stream.samples_processed += stream.pcm.size();
++    stream.pcm.clear();
++    if (update) {
++        update->result_changed = true;
++        update->audio_committed_ms = static_cast<int64_t>(stream.samples_processed) * 1000 / gm->caps.native_sample_rate;
++    }
++    return publish_tokens(gc, gm, stream.tokens, stream.frames, {});
++}
++
++void stream_reset(transcribe_session * session) {
++    auto * gc = static_cast<GigaamSession *>(session);
++    gc->stream = {};
++    gc->listen_vocabulary_applied = false;
++}
++
++bool accepts_ext_kind(const transcribe_model * model, transcribe_ext_slot slot, uint32_t kind) {
++    return (slot == TRANSCRIBE_EXT_SLOT_RUN && kind == TRANSCRIBE_EXT_KIND_LISTEN_DECODE) ||
++           (slot == TRANSCRIBE_EXT_SLOT_STREAM && kind == TRANSCRIBE_EXT_KIND_LISTEN_STREAM &&
++            model && model->caps.supports_streaming);
+ }
+ 
+ }  // namespace
+@@ -1049,11 +1242,11 @@
+     /*.init_context     =*/init_context,
+     /*.run              =*/run,
+     /*.run_batch        =*/run_batch,
+-    /*.stream_validate  =*/nullptr,
+-    /*.stream_begin     =*/nullptr,
+-    /*.stream_feed      =*/nullptr,
+-    /*.stream_finalize  =*/nullptr,
+-    /*.stream_reset     =*/nullptr,
++    /*.stream_validate  =*/stream_validate,
++    /*.stream_begin     =*/stream_begin,
++    /*.stream_feed      =*/stream_feed,
++    /*.stream_finalize  =*/stream_finalize,
++    /*.stream_reset     =*/stream_reset,
+     /*.accepts_ext_kind =*/accepts_ext_kind,
+     /*.run_validate     =*/run_validate,
+ };
+diff --git a/src/arch/gigaam/decoder.h b/src/arch/gigaam/decoder.h
+--- a/src/arch/gigaam/decoder.h
++++ b/src/arch/gigaam/decoder.h
+@@ -50,6 +50,13 @@
+ // [T_enc * d_model] in T-major order — element (t, d) at offset
+ // t*d_model + d. Matches the reference's `encoded.transpose(1, 2)`
+ // flat layout.
++struct RnntStreamState {
++    std::vector<float> h, c;
++    int last_token = -1;
++    int frame_offset = 0;
++    int phrase_state = 0;
++};
++
+ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & host,
+                                      const GigaamHParams &      hp,
+                                      const float *              encoded,
+@@ -57,7 +64,9 @@
+                                      int                        max_symbols_per_step,
+                                      std::vector<int> &         out_tokens,
+                                      std::vector<int> &         out_frames,
+-                                     const PhraseBoost *        boost = nullptr);
++                                     const PhraseBoost *        boost = nullptr,
++                                     const uint8_t *           cyrillic = nullptr,
++                                     RnntStreamState *          stream = nullptr);
+ 
+ struct RnntHypothesis {
+     std::vector<int> tokens;
+@@ -67,7 +76,8 @@
+ transcribe_status decode_rnnt_beam(transcribe_session & session, const HostDecoderWeights & host,
+                                   const GigaamHParams & hp, const float * encoded, int T_enc,
+                                   int max_symbols_per_step, int width, const PhraseBoost * boost,
+-                                  std::vector<RnntHypothesis> & hypotheses);
++                                  std::vector<RnntHypothesis> & hypotheses,
++                                  const uint8_t * cyrillic = nullptr);
+ 
+ // CTC greedy decode. `encoded` matches the RNN-T layout
+ // ([T_enc * d_model] T-major). The 1×1 Conv1d head reduces to a
+diff --git a/src/arch/gigaam/decoder.cpp b/src/arch/gigaam/decoder.cpp
+--- a/src/arch/gigaam/decoder.cpp
++++ b/src/arch/gigaam/decoder.cpp
+@@ -373,14 +373,23 @@
+ 
+ // Called only for a non-blank emission. The model still owns the
+ // decision to advance time. Batched projection defers the output bias.
+-static int biased_emission(const PhraseBoost & boost, int state, float * scores,
+-                           int blank, const float * output_bias = nullptr) {
++static void penalize_cyrillic(float * scores, int blank, const uint8_t * cyrillic) {
++    constexpr float penalty = 8.0f;
++    if (!cyrillic) return;
++    for (int id = 0; id < blank; ++id) {
++        if (cyrillic[id]) scores[id] -= penalty;
++    }
++}
++
++static int biased_emission(const PhraseBoost * boost, int state, float * scores,
++                           int blank, const uint8_t * cyrillic, const float * output_bias = nullptr) {
+     if (output_bias) {
+         for (int i = 0; i < blank; ++i) {
+             scores[i] += output_bias[i];
+         }
+     }
+-    boost.apply(state, scores, blank, -1);
++    if (boost) boost->apply(state, scores, blank, -1);
++    penalize_cyrillic(scores, blank, cyrillic);
+     return static_cast<int>(std::max_element(scores, scores + blank) - scores);
+ }
+ 
+@@ -428,9 +437,13 @@
+                                      int                        max_symbols_per_step,
+                                      std::vector<int> &         out_tokens,
+                                      std::vector<int> &         out_frames,
+-                                     const PhraseBoost *        boost) {
+-    out_tokens.clear();
+-    out_frames.clear();
++                                     const PhraseBoost *        boost,
++                                     const uint8_t *           cyrillic,
++                                     RnntStreamState *          stream) {
++    if (!stream) {
++        out_tokens.clear();
++        out_frames.clear();
++    }
+ 
+     const int H        = hp.pred_hidden;
+     const int joint_h  = hp.joint_hidden;
+@@ -439,8 +452,8 @@
+ 
+     auto enc_proj_all = project_encoder(host, hp, encoded, T_enc);
+ 
+-    std::vector<float> h_cur(H, 0.0f);
+-    std::vector<float> c_cur(H, 0.0f);
++    std::vector<float> h_cur = stream && !stream->h.empty() ? std::move(stream->h) : std::vector<float>(H);
++    std::vector<float> c_cur = stream && !stream->c.empty() ? std::move(stream->c) : std::vector<float>(H);
+     std::vector<float> h_next(H, 0.0f);
+     std::vector<float> c_next(H, 0.0f);
+     std::vector<float> gates(4 * H, 0.0f);
+@@ -452,7 +465,8 @@
+     std::vector<float> span_logits;
+     std::vector<int>   span_tokens;
+ 
+-    bool fresh = true;  // first step uses zero input + zero state (reference predict(None, None))
++    int last_token = stream ? stream->last_token : -1;
++    const int frame_offset = stream ? stream->frame_offset : 0;
+ 
+     // Predictor-dirty cache: on a blank emission `(prev_token, h_cur, c_cur)`
+     // are unchanged, so the next LSTM step would deterministically produce
+@@ -470,14 +484,13 @@
+     constexpr int lookahead_max = 32;
+     int           lookahead     = lookahead_min;
+     int           t             = 0;
+-    int           boost_state   = PhraseBoost::root;
++    int           boost_state   = stream ? stream->phrase_state : PhraseBoost::root;
+     while (t < T_enc) {
+         if (predictor_dirty) {
+-            if (fresh) {
++            if (last_token < 0) {
+                 std::fill(pred_in.begin(), pred_in.end(), 0.0f);
+             } else {
+-                const int prev = out_tokens.back();
+-                std::memcpy(pred_in.data(), host.pred_embed.data() + static_cast<size_t>(prev) * H, H * sizeof(float));
++                std::memcpy(pred_in.data(), host.pred_embed.data() + static_cast<size_t>(last_token) * H, H * sizeof(float));
+             }
+             lstm_step(pred_in.data(), h_cur.data(), c_cur.data(), host.lstm_Wx[0].data(), host.lstm_Wh[0].data(),
+                       host.lstm_b[0].data(), H, h_next.data(), c_next.data(), gates.data());
+@@ -502,24 +515,23 @@
+         // Commit the first token and candidate predictor state at its frame.
+         t += offset;
+         int tok = span_tokens[offset];
+-        if (boost) {
++        if (boost || cyrillic) {
+             float * scores = span_logits.data() + static_cast<size_t>(offset) * n_class;
+-            tok = biased_emission(*boost, boost_state, scores, blank_id, host.joint_out_b.data());
+-            boost_state = boost->next(boost_state, tok);
++            tok = biased_emission(boost, boost_state, scores, blank_id, cyrillic, host.joint_out_b.data());
++            if (boost) boost_state = boost->next(boost_state, tok);
+         }
+         out_tokens.push_back(tok);
+-        out_frames.push_back(t);
++        out_frames.push_back(frame_offset + t);
++        last_token      = tok;
+         h_cur           = h_next;
+         c_cur           = c_next;
+-        fresh           = false;
+         predictor_dirty = true;
+ 
+         // A frame may emit more than one token. Continue with scalar scoring
+         // on this frame until blank or max_symbols_per_step advances time.
+         int sym_count = 1;
+         while (max_symbols_per_step <= 0 || sym_count < max_symbols_per_step) {
+-            const int prev = out_tokens.back();
+-            std::memcpy(pred_in.data(), host.pred_embed.data() + static_cast<size_t>(prev) * H, H * sizeof(float));
++            std::memcpy(pred_in.data(), host.pred_embed.data() + static_cast<size_t>(last_token) * H, H * sizeof(float));
+             lstm_step(pred_in.data(), h_cur.data(), c_cur.data(), host.lstm_Wx[0].data(), host.lstm_Wh[0].data(),
+                       host.lstm_b[0].data(), H, h_next.data(), c_next.data(), gates.data());
+             predictor_dirty     = false;
+@@ -531,12 +543,13 @@
+                 break;
+             }
+             // A token commits the candidate state and invalidates the cache.
+-            if (boost) {
+-                tok = biased_emission(*boost, boost_state, logits.data(), blank_id);
+-                boost_state = boost->next(boost_state, tok);
++            if (boost || cyrillic) {
++                tok = biased_emission(boost, boost_state, logits.data(), blank_id, cyrillic);
++                if (boost) boost_state = boost->next(boost_state, tok);
+             }
+             out_tokens.push_back(tok);
+-            out_frames.push_back(t);
++            out_frames.push_back(frame_offset + t);
++            last_token      = tok;
+             h_cur           = h_next;
+             c_cur           = c_next;
+             predictor_dirty = true;
+@@ -545,6 +558,13 @@
+         ++t;
+     }
+ 
++    if (stream) {
++        stream->h = std::move(h_cur);
++        stream->c = std::move(c_cur);
++        stream->last_token = last_token;
++        stream->frame_offset += T_enc;
++        stream->phrase_state = boost_state;
++    }
+     return TRANSCRIBE_OK;
+ }
+ 
+@@ -660,7 +680,8 @@
+ transcribe_status decode_rnnt_beam(transcribe_session & session, const HostDecoderWeights & host,
+                                   const GigaamHParams & hp, const float * encoded, int T_enc,
+                                   int max_symbols_per_step, int width, const PhraseBoost * boost,
+-                                  std::vector<RnntHypothesis> & hypotheses) {
++                                  std::vector<RnntHypothesis> & hypotheses,
++                                  const uint8_t * cyrillic) {
+     hypotheses.clear();
+     if (!encoded || T_enc <= 0 || hp.joint_n_classes < 2 || width < 2 || width > 4 || max_symbols_per_step <= 0) {
+         return TRANSCRIBE_ERR_INVALID_ARG;
+@@ -717,9 +738,10 @@
+                 // Preserve the probability of advancing time. The vocabulary
+                 // redistributes the speech mass among non-blank tokens only.
+                 double speech_adjustment = -normalizer;
+-                if (boost) {
+-                    const bool adjusted = boost->apply(path.phrase_state, logits.data(), blank, -1);
+-                    const double biased_mass = adjusted ? log_sum_exp(logits.data(), blank) : speech_mass;
++                if (boost || cyrillic) {
++                    const bool boosted = boost && boost->apply(path.phrase_state, logits.data(), blank, -1);
++                    penalize_cyrillic(logits.data(), blank, cyrillic);
++                    const double biased_mass = boosted || cyrillic ? log_sum_exp(logits.data(), blank) : speech_mass;
+                     speech_adjustment = speech_mass - normalizer - biased_mass;
+                 }
+                 const auto better_token = [&](int a, int b) {
+diff --git a/src/arch/gigaam/encoder.h b/src/arch/gigaam/encoder.h
+--- a/src/arch/gigaam/encoder.h
++++ b/src/arch/gigaam/encoder.h
+@@ -41,6 +41,22 @@
+     // T_pad / ds, 1] = PyTorch ZapformerStack output (1, T_pad / ds, ds * D).
+     // Dumped as `enc.stage.<s>.out`; empty for the Conformer encoder.
+     std::vector<ggml_tensor *> zap_stage_outs;
++};
++
++struct ZapStreamBuild {
++    struct Cache {
++        ggml_tensor * input;
++        ggml_tensor * output;
++    };
++    struct Input {
++        ggml_tensor * tensor;
++        std::vector<float> values;
++    };
++
++    int valid_mel = 0;
++    int previous_frames = 0;
++    std::vector<Cache> caches;
++    std::vector<Input> inputs;
+ };
+ 
+ struct EncoderBuild {
+@@ -101,7 +117,8 @@
+                                  ggml_type             kv_type       = GGML_TYPE_COUNT,
+                                  const char *          backend_name  = "",
+                                  int                   n_batch       = 1,
+-                                 bool                  batch_var_len = false);
++                                 bool                  batch_var_len = false,
++                                 ZapStreamBuild *      stream = nullptr);
+ 
+ // Fill eb's Zapformer RoPE rotations (no-op for Conformer graphs): rotation t
+ // turns the adjacent lanes (2i, 2i + 1) by the cos/sin of the reference's
+diff --git a/src/arch/gigaam/encoder.cpp b/src/arch/gigaam/encoder.cpp
+--- a/src/arch/gigaam/encoder.cpp
++++ b/src/arch/gigaam/encoder.cpp
+@@ -14,6 +14,7 @@
+ #include "transcribe-log.h"
+ #include "weights.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -317,6 +318,51 @@
+     return ggml_concat(ctx, z, x, /*dim=*/1);
+ }
+ 
++constexpr int zap_stream_history = 32;
++
++// Keep the time tail as a graph output. Host storage is owned by one ASR
++// session and written back before the next graph runs.
++ggml_tensor * zap_stream_history_input(ggml_context * ctx, ggml_tensor * current, int axis,
++                                        int history, int valid, ZapStreamBuild & stream) {
++    int64_t shape[GGML_MAX_DIMS] = {current->ne[0], current->ne[1], current->ne[2], current->ne[3]};
++    shape[axis] = history;
++    auto * cache = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, shape[0], shape[1], shape[2], shape[3]);
++    ggml_set_input(cache);
++    auto * joined = ggml_concat(ctx, cache, current, axis);
++    auto * tail = ggml_cont(ctx, ggml_view_4d(ctx, joined, shape[0], shape[1], shape[2], shape[3],
++        joined->nb[1], joined->nb[2], joined->nb[3], valid * joined->nb[axis]));
++    ggml_set_output(tail);
++    stream.caches.push_back({cache, tail});
++    return joined;
++}
++
++ggml_tensor * zap_stream_valid(ggml_context * ctx, int frames, int valid, ZapStreamBuild & stream) {
++    if (frames == valid) return nullptr;
++    auto * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, frames);
++    ggml_set_input(tensor);
++    std::vector<float> values(static_cast<size_t>(frames), 0.0f);
++    std::fill_n(values.begin(), valid, 1.0f);
++    stream.inputs.push_back({tensor, std::move(values)});
++    return tensor;
++}
++
++ggml_tensor * zap_stream_mask(ggml_context * ctx, int frames, int history, int previous,
++                              int valid, bool mean, ZapStreamBuild & stream) {
++    const int keys = history + frames;
++    auto * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, keys, frames);
++    ggml_set_input(tensor);
++    std::vector<float> values(static_cast<size_t>(keys) * frames, mean ? 0.0f : -INFINITY);
++    for (int q = 0; q < frames; ++q) {
++        const int start = std::max(q, history - previous);
++        const int end = history + valid;
++        if (end <= start) continue;
++        auto at = values.begin() + static_cast<size_t>(q) * keys;
++        std::fill(at + start, at + end, mean ? 1.0f / float(end - start) : 0.0f);
++    }
++    stream.inputs.push_back({tensor, std::move(values)});
++    return tensor;
++}
++
+ // Frontend 2D conv. The direct CONV_2D op skips im2col's KW*KH-fold copy of the
+ // activation and the transpose back from the matmul layout; on Metal (M1) the
+ // frontend drops from ~20 ms to ~7 ms for 11 s of audio (CPU: neutral).
+@@ -336,7 +382,8 @@
+                                        ggml_tensor *                    mel_in,
+                                        bool                             causal,
+                                        bool                             direct_conv,
+-                                       bool                             swish) {
++                                       bool                             swish,
++                                       ZapStreamBuild *                  stream) {
+     const int64_t T_mel = mel_in->ne[0];
+     const int64_t F     = mel_in->ne[1];
+     const int64_t B     = mel_in->ne[2];
+@@ -349,28 +396,46 @@
+     // im2col: Metal's direct CONV_2D stages operands in half, and on the raw
+     // log-mel input that triples the frontend drift (enc.subsample.out mean
+     // abs 9e-5 -> 3e-4 vs the F32 reference) for ~3 ms.
+-    if (causal) {
++    int valid = stream ? stream->valid_mel : static_cast<int>(T_mel);
++    const auto mask_time = [&] {
++        if (stream) {
++            if (auto * mask = zap_stream_valid(ctx, static_cast<int>(x->ne[1]), valid, *stream))
++                x = ggml_mul(ctx, x, mask);
++        }
++    };
++    mask_time();
++    if (stream) {
++        x = zap_stream_history_input(ctx, x, 1, 2, valid, *stream);
++        x = conf::conv_2d_f32(ctx, fe.conv0_w, x, 1, 1, 1, 0, 1, 1);
++    } else if (causal) {
+         x = zap_causal_time_pad(ctx, x, 2);
+         x = conf::conv_2d_f32(ctx, fe.conv0_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/1, /*p1=*/0, 1, 1);
+     } else {
+         x = conf::conv_2d_f32(ctx, fe.conv0_w, x, 1, 1, 1, 1, 1, 1);
+     }
+     x = zap_activation(ctx, conf::add_conv_bias(ctx, x, fe.conv0_b), swish);
++    mask_time();
+ 
+     // Conv2: stride=2, pad=(pH=1, pW=0) -> p0=0 (W/freq), p1=1 (H/time).
+-    x = zap_conv_2d(ctx, fe.conv1_w, x, /*s0=*/2, /*s1=*/2, /*p0=*/0, /*p1=*/1, direct_conv);
++    if (stream) x = zap_stream_history_input(ctx, x, 1, 1, valid, *stream);
++    x = zap_conv_2d(ctx, fe.conv1_w, x, 2, 2, 0, stream ? 0 : 1, direct_conv);
+     x = zap_activation(ctx, conf::add_conv_bias(ctx, x, fe.conv1_b), swish);
++    valid = (valid + 1) / 2;
++    mask_time();
+ 
+     // Conv3: stride=2, pad=(pH=1, pW=0).
+-    x = zap_conv_2d(ctx, fe.conv2_w, x, /*s0=*/2, /*s1=*/2, /*p0=*/0, /*p1=*/1, direct_conv);
++    if (stream) x = zap_stream_history_input(ctx, x, 1, 1, valid, *stream);
++    x = zap_conv_2d(ctx, fe.conv2_w, x, 2, 2, 0, stream ? 0 : 1, direct_conv);
+     x = zap_activation(ctx, conf::add_conv_bias(ctx, x, fe.conv2_b), swish);
++    valid = (valid + 1) / 2;
++    mask_time();
+ 
+     // ZapformerConvNeXt: residual + pw2(activation(pw1(dw(x)))).
+     {
+         ggml_tensor * res = x;
+         ggml_tensor * y   = x;
+-        if (causal) {
+-            y = zap_causal_time_pad(ctx, y, 2);
++        if (stream || causal) {
++            y = stream ? zap_stream_history_input(ctx, y, 1, 2, valid, *stream) : zap_causal_time_pad(ctx, y, 2);
+             y = conf::conv_2d_dw_direct_f32(ctx, fe.cn_dw_w, y, 1, 1, /*p0=*/1, /*p1=*/0, 1, 1);
+         } else {
+             y = conf::conv_2d_dw_direct_f32(ctx, fe.cn_dw_w, y, 1, 1, 3, 3, 1, 1);
+@@ -389,6 +454,7 @@
+ 
+     // Output linear -> [d_model, T_enc, B].
+     x = ggml_add(ctx, ggml_mul_mat(ctx, fe.out_w, x), fe.out_b);
++    if (stream) mask_time();
+     return x;
+ }
+ 
+@@ -400,7 +466,14 @@
+                                    const ZapformerStageHParams & shp,
+                                    bool                          use_flash,
+                                    ggml_tensor *                 attn_mask,
+-                                   ggml_tensor *                 attn_mask_f16) {
++                                   ggml_tensor *                 attn_mask_f16,
++                                   ZapStreamBuild *               stream,
++                                   int                            history,
++                                   int                            valid) {
++    if (stream) {
++        x_qk = zap_stream_history_input(ctx, x_qk, 1, history, valid, *stream);
++        x_vg = zap_stream_history_input(ctx, x_vg, 1, history, valid, *stream);
++    }
+     const int     H     = shp.n_heads;
+     const int     qdim  = shp.qdim;
+     const int     vdim  = shp.vdim;
+@@ -426,7 +499,9 @@
+     ggml_prec_set_src(qk_rot, GGML_PREC_F32, 1);
+ 
+     // q and k are strided [qdim, H, T_s, 1] views into the rotated qk.
+-    ggml_tensor * q = ggml_view_4d(ctx, qk_rot, qdim, H, T_s, 1, qk_rot->nb[1], qk_rot->nb[2], qk_rot->nb[2] * T_s, 0);
++    const int64_t query_frames = T_s - history;
++    ggml_tensor * q = ggml_view_4d(ctx, qk_rot, qdim, H, query_frames, 1, qk_rot->nb[1], qk_rot->nb[2],
++                                  qk_rot->nb[2] * T_s, history * qk_rot->nb[2]);
+     ggml_tensor * k = ggml_view_4d(ctx, qk_rot, qdim, H, T_s, 1, qk_rot->nb[1], qk_rot->nb[2], qk_rot->nb[2] * T_s,
+                                    static_cast<size_t>(dq) * ggml_element_size(qk_rot));
+ 
+@@ -435,7 +510,8 @@
+     ggml_tensor * vg    = ggml_add(ctx, ggml_mul_mat(ctx, lw.attn_vg_in_w, x_vg), lw.attn_vg_in_b);
+     ggml_tensor * v_raw = ggml_view_3d(ctx, vg, dv, T_s, B, vg->nb[1], vg->nb[2], 0);
+     ggml_tensor * g_in  = ggml_view_3d(ctx, vg, dv, T_s, B, vg->nb[1], vg->nb[2], dv * vg->nb[0]);
+-    ggml_tensor * g_out = ggml_view_3d(ctx, vg, dv, T_s, B, vg->nb[1], vg->nb[2], 2 * dv * vg->nb[0]);
++    ggml_tensor * g_out = ggml_view_3d(ctx, vg, dv, query_frames, B, vg->nb[1], vg->nb[2],
++                                       2 * dv * vg->nb[0] + history * vg->nb[1]);
+ 
+     ggml_tensor * v = ggml_mul(ctx, v_raw, ggml_sigmoid(ctx, g_in));
+     v               = ggml_reshape_4d(ctx, v, vdim, H, T_s, B);
+@@ -464,7 +540,7 @@
+         o                   = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));
+     }
+ 
+-    o = ggml_reshape_3d(ctx, o, dv, T_s, B);
++    o = ggml_reshape_3d(ctx, o, dv, query_frames, B);
+     o = ggml_mul(ctx, o, ggml_sigmoid(ctx, g_out));
+     o = ggml_add(ctx, ggml_mul_mat(ctx, lw.attn_out_w, o), lw.attn_out_b);
+     return o;
+@@ -476,7 +552,10 @@
+                                    int                           kernel,
+                                    ggml_tensor *                 valid_mask,
+                                    int64_t                       T_valid,
+-                                   bool                          swish) {
++                                   bool                          swish,
++                                   ZapStreamBuild *               stream,
++                                   int                            history,
++                                   ggml_tensor *                 mean_weights) {
+     const int64_t D   = x->ne[0];
+     const int64_t T_s = x->ne[1];
+     const int64_t B   = x->ne[2];
+@@ -493,11 +572,17 @@
+     // Global mean over valid frames: average over all T_s frames (padded
+     // frames are zero) rescaled by T_s / T_valid.
+     const float   t_valid = static_cast<float>(T_valid > 0 ? T_valid : 1);
+-    ggml_tensor * mean    = ggml_pool_2d(ctx, ggml_reshape_4d(ctx, cx, D, T_s, B, 1), GGML_OP_POOL_AVG, 1,
+-                                         static_cast<int>(T_s), 1, static_cast<int>(T_s), 0, 0);
+-    mean                  = ggml_scale(ctx, mean, static_cast<float>(T_s) / t_valid);
+-    mean                  = ggml_reshape_3d(ctx, mean, D, 1, B);
+-    mean                  = ggml_mul(ctx, mean, lw.conv_weighted_mean_w);
++    ggml_tensor * mean;
++    if (stream) {
++        auto * past = zap_stream_history_input(ctx, cx, 1, history, static_cast<int>(T_valid), *stream);
++        mean = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, past)), mean_weights);
++    } else {
++        mean = ggml_pool_2d(ctx, ggml_reshape_4d(ctx, cx, D, T_s, B, 1), GGML_OP_POOL_AVG, 1,
++                            static_cast<int>(T_s), 1, static_cast<int>(T_s), 0, 0);
++        mean = ggml_scale(ctx, mean, static_cast<float>(T_s) / t_valid);
++        mean = ggml_reshape_3d(ctx, mean, D, 1, B);
++    }
++    mean = ggml_mul(ctx, mean, lw.conv_weighted_mean_w);
+ 
+     // Depthwise 1D conv with symmetric padding (kernel-1)/2, as a direct
+     // depthwise 2D conv on the channel-contiguous (CWHN) layout: the input is
+@@ -510,9 +595,13 @@
+     }
+     knl              = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, knl, kernel, D)));  // ne [D, K]
+     knl              = ggml_permute(ctx, ggml_reshape_4d(ctx, knl, D, 1, 1, kernel), 3, 1, 2, 0);  // ne [K, 1, 1, D]
+-    ggml_tensor * xw = ggml_permute(ctx, ggml_reshape_4d(ctx, cx, D, T_s, 1, B), 2, 0, 1, 3);      // ne [T_s, 1, D, B]
+-    ggml_tensor * yw = ggml_conv_2d_dw_direct(ctx, knl, xw, /*s0=*/1, /*s1=*/1, /*p0=*/(kernel - 1) / 2, /*p1=*/0,
+-                                              /*d0=*/1, /*d1=*/1);
++    const int radius = (kernel - 1) / 2;
++    if (stream && radius > 0) {
++        cx = zap_stream_history_input(ctx, cx, 1, radius, static_cast<int>(T_valid), *stream);
++        cx = ggml_pad(ctx, cx, 0, radius, 0, 0);
++    }
++    ggml_tensor * xw = ggml_permute(ctx, ggml_reshape_4d(ctx, cx, D, cx->ne[1], 1, B), 2, 0, 1, 3);
++    ggml_tensor * yw = ggml_conv_2d_dw_direct(ctx, knl, xw, 1, 1, stream ? 0 : radius, 0, 1, 1);
+     ggml_tensor * y  = ggml_reshape_3d(ctx, ggml_permute(ctx, yw, 1, 2, 0, 3), D, T_s, B);
+     y                = ggml_add(ctx, y, lw.conv_dw_b);
+ 
+@@ -534,14 +623,19 @@
+                                     ggml_tensor *                 attn_mask,
+                                     ggml_tensor *                 attn_mask_f16,
+                                     int64_t                       T_valid,
+-                                    bool                          swish) {
++                                    bool                          swish,
++                                    ZapStreamBuild *               stream,
++                                    int                            history,
++                                    ggml_tensor *                 mean_weights) {
+     ggml_tensor * residual = x;
+     ggml_tensor * qk       = x;
+ 
+     x = ggml_add(ctx, x, zap_feed_forward(ctx, x, lw.ff1_in_w, lw.ff1_in_b, lw.ff1_out_w, lw.ff1_out_b, swish));
+-    x = ggml_add(ctx, x, build_zapformer_attn(ctx, qk, x, rope, lw, shp, use_flash, attn_mask, attn_mask_f16));
++    x = ggml_add(ctx, x, build_zapformer_attn(ctx, qk, x, rope, lw, shp, use_flash, attn_mask, attn_mask_f16,
++                                             stream, history, static_cast<int>(T_valid)));
+     if (shp.conv_kernel > 0) {
+-        x = ggml_add(ctx, x, build_zapformer_conv(ctx, x, lw, shp.conv_kernel, valid_mask, T_valid, swish));
++        x = ggml_add(ctx, x, build_zapformer_conv(ctx, x, lw, shp.conv_kernel, valid_mask, T_valid,
++                                                 swish, stream, history, mean_weights));
+         x = ggml_add(ctx, x, zap_feed_forward(ctx, x, lw.ff2_in_w, lw.ff2_in_b, lw.ff2_out_w, lw.ff2_out_b, swish));
+     }
+ 
+@@ -553,7 +647,8 @@
+                                            const GigaamWeights & w,
+                                            const GigaamHParams & hp,
+                                            int                   n_mel_frames,
+-                                           const char *          backend_name) {
++                                           const char *          backend_name,
++                                           ZapStreamBuild *      stream) {
+     EncoderBuild eb{};
+     eb.mel_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_mel_frames, hp.fe_num_mels, 1);
+     if (eb.mel_in == nullptr) {
+@@ -563,7 +658,7 @@
+     ggml_set_input(eb.mel_in);
+ 
+     ggml_tensor * x = build_zapformer_frontend(ctx, w.zapformer.frontend, eb.mel_in, hp.zap_causal_frontend,
+-                                               conf::detect_direct_pw(backend_name), hp.zap_swish);
++                                               conf::detect_direct_pw(backend_name), hp.zap_swish, stream);
+     ggml_set_name(x, "enc.subsample.out");
+     eb.dumps.pre_encode_out = x;
+     transcribe::debug::mark_tensor_for_dump(x);
+@@ -592,7 +687,11 @@
+     // Every stage rotates positions 0..T_s-1, a prefix of them; the loader
+     // requires one qdim for all stages.
+     const int64_t rope_qdim = hp.zap_stages.front().qdim;
+-    eb.zap_rope_in          = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rope_qdim, rope_qdim, T_pad);
++    const int history_full = stream ? zap_stream_history : 0;
++    const int valid_full = stream ? (stream->valid_mel + 3) / 4 : static_cast<int>(T_orig);
++    auto * valid_full_mask = stream ? zap_stream_valid(ctx, static_cast<int>(T_pad), valid_full, *stream)
++                                   : eb.zap_valid_mask_in;
++    eb.zap_rope_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rope_qdim, rope_qdim, T_pad + history_full);
+     ggml_set_name(eb.zap_rope_in, "zap.rope");
+     ggml_set_input(eb.zap_rope_in);
+ 
+@@ -620,19 +719,31 @@
+         const int64_t ds  = shp.downsampling;
+         const int64_t T_s = T_pad / ds;
+ 
+-        if (ds > 1 && eb.zap_valid_mask_in != nullptr) {
+-            x = ggml_mul(ctx, x, eb.zap_valid_mask_in);
++        if (ds > 1 && valid_full_mask != nullptr) {
++            x = ggml_mul(ctx, x, valid_full_mask);
+         }
+         if (ds > 1) {
+             x = ggml_reshape_3d(ctx, x, d_model * ds, T_s, 1);
+         }
+ 
+-        ggml_tensor * rope_s      = ggml_view_3d(ctx, eb.zap_rope_in, rope_qdim, rope_qdim, T_s, eb.zap_rope_in->nb[1],
+-                                                 eb.zap_rope_in->nb[2], 0);
+-        ggml_tensor * valid_s     = (ds == 1) ? eb.zap_valid_mask_in : nullptr;
++        const int history = history_full / ds;
++        ggml_tensor * rope_s = ggml_view_3d(ctx, eb.zap_rope_in, rope_qdim, rope_qdim, T_s + history,
++                                            eb.zap_rope_in->nb[1], eb.zap_rope_in->nb[2], 0);
++        ggml_tensor * valid_s     = (ds == 1) ? valid_full_mask : nullptr;
+         ggml_tensor * attn_mask_s = (ds == 1) ? eb.zap_attn_mask_in : nullptr;
++        ggml_tensor * mean_weights = nullptr;
++        const int valid_stream_frames = (valid_full + ds - 1) / ds;
++        if (stream) {
++            valid_s = ds == 1 ? valid_full_mask : nullptr;
++            if (ds > 1 && shp.conv_kernel > 0)
++                valid_s = zap_stream_valid(ctx, static_cast<int>(T_s), valid_stream_frames, *stream);
++            const int previous = std::min(history, stream->previous_frames / static_cast<int>(ds));
++            attn_mask_s = zap_stream_mask(ctx, static_cast<int>(T_s), history, previous, valid_stream_frames, false, *stream);
++            if (shp.conv_kernel > 0)
++                mean_weights = zap_stream_mask(ctx, static_cast<int>(T_s), history, previous, valid_stream_frames, true, *stream);
++        }
+         ggml_tensor * attn_f16_s  = (ds == 1) ? attn_mask_f16 : nullptr;
+-        const int64_t T_valid_s   = (ds == 1) ? T_orig : T_s;
++        const int64_t T_valid_s   = stream ? valid_stream_frames : (ds == 1) ? T_orig : T_s;
+ 
+         ggml_tensor * stack_res = x;
+         x                       = ggml_mul_mat(ctx, sw.proj_w, x);
+@@ -642,7 +753,7 @@
+         for (int l = 0; l < shp.n_layers; ++l) {
+             const auto & lw = sw.layers[l];
+             x = build_zapformer_layer(ctx, x, rope_s, lw, shp, use_flash, valid_s, attn_mask_s, attn_f16_s, T_valid_s,
+-                                      hp.zap_swish);
++                                      hp.zap_swish, stream, history, mean_weights);
+             if (lw.film_w != nullptr) {
+                 // Apply FiLM to both the next layer input and the stage bypass.
+                 ggml_tensor * film  = ggml_add(ctx, ggml_mul_mat(ctx, lw.film_w, language), lw.film_b);
+@@ -697,6 +808,9 @@
+ 
+     eb.graph = ggml_new_graph_custom(ctx, /*size=*/8192, /*grads=*/false);
+     ggml_build_forward_expand(eb.graph, eb.out);
++    if (stream) {
++        for (const auto & cache : stream->caches) ggml_build_forward_expand(eb.graph, cache.output);
++    }
+     return eb;
+ }
+ 
+@@ -715,7 +829,8 @@
+                                  ggml_type /*kv_type*/,
+                                  const char * backend_name,
+                                  int          n_batch,
+-                                 bool         batch_var_len) {
++                                 bool                  batch_var_len,
++                                 ZapStreamBuild *      stream) {
+     EncoderBuild eb{};
+     if (ctx == nullptr || n_mel_frames <= 0) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+@@ -732,7 +847,7 @@
+                     n_batch);
+             return eb;
+         }
+-        return build_zapformer_encoder_graph(ctx, w, hp, n_mel_frames, backend_name);
++        return build_zapformer_encoder_graph(ctx, w, hp, n_mel_frames, backend_name, stream);
+     }
+ 
+     if (n_batch < 1) {

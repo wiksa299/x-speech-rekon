@@ -42,9 +42,11 @@ struct Begin {
           terms(request.value("terms", std::vector<std::string>{})), language(request.value("language", "")),
           cpu_threads(request.value("cpu_threads", 0)),
           beam(std::clamp(request.value("beam_width", 1), 1, int(XSL_MAX_CANDIDATES))),
+          stream_ms(request.value("stream_ms", 0)),
           boost(std::clamp(request.value("vocabulary_weight", -1.0f), -1.0f, 4.0f)),
           microphone_test(request.value("microphone_test", false)), timings(request.value("diagnostic_timings", false)),
           early(request.value("early", false)),
+          prefer_english(request.value("prefer_english", false)),
           reduce_cpu_memory(request.value("reduce_cpu_memory", false)) {
         if (microphone_test && !wav.empty()) throw std::invalid_argument("Invalid begin request");
     }
@@ -53,9 +55,9 @@ struct Begin {
     fs::path wav, injection;
     std::vector<std::string> terms;
     std::string language;
-    int cpu_threads, beam;
+    int cpu_threads, beam, stream_ms;
     float boost;
-    bool microphone_test, timings, early, reduce_cpu_memory;
+    bool microphone_test, timings, early, prefer_english, reduce_cpu_memory;
 };
 
 struct Configure {
@@ -287,6 +289,8 @@ private:
             message["compute"] = actual_compute_;
             message["cpu_fallback"] = requested_compute_ != "cpu" && actual_compute_ == "CPU";
             message["reduced_cpu_memory"] = reduced_cpu_memory_;
+            if (model_id_ == nemotron_id)
+                message["nemotron_chunk_mask"] = transcribe_listen_nemotron_chunk_mask(model_.get());
             const auto weights = transcribe_listen_gpu_weight_bytes(model_.get());
             if (weights) message["gpu_weight_bytes"] = weights;
         }
@@ -614,12 +618,14 @@ private:
 
     void capture_audio(MicrophoneCapture& microphone, Control& control) {
         const auto& request = control.request;
-        microphone.record(control.recording, request.microphone, request.injection,
-            request.microphone_test || request.timings, control.released, control.cancelled,
+        const bool report_levels = request.microphone_test || request.timings;
+        microphone.record(control.recording, request.microphone, request.injection, report_levels,
+            control.released, control.cancelled,
             [&](float level, bool started, size_t count) {
-                Json event = {{"type", started ? "capture" : "level"}, {"session", control.request.session}, {"level", level}};
+                Json event = {{"type", started ? "capture" : "level"}, {"session", request.session}};
                 if (started) event["first_audio_ns"] = control.recording.first_audio_ns.load();
-                if (control.recording.microphone_test)
+                if (report_levels) event["level"] = level;
+                if (request.microphone_test)
                     event["capture_ms"] = count * 1000 / sample_rate;
                 publish(event);
             });
@@ -702,25 +708,29 @@ Json Engine::transcribe(Control& control) {
 
     const auto& terms = request.terms;
     std::vector<const char*> pointers;
-    for (const auto& term : terms) pointers.push_back(term.c_str());
     uint32_t vocabulary = XSL_VOCAB_NONE;
     transcribe_run_params params{};
     transcribe_run_params_init(&params);
-    const bool streaming = request.early;
+    const bool streaming = request.early && transcribe_model_accepts_ext_kind(
+        model_.get(), TRANSCRIBE_EXT_SLOT_STREAM, TRANSCRIBE_EXT_KIND_LISTEN_STREAM);
     transcribe_listen_decode_params decode_options{};
     transcribe_listen_decode_params_init(&decode_options);
     decode_options.beam_width = request.beam;
     decode_options.vocabulary_boost = request.boost;
-    if (!streaming && (decode_options.beam_width > 1 || decode_options.vocabulary_boost >= 0.0f))
+    decode_options.prefer_latin = request.prefer_english && model_id_ == gigaam_v4_id;
+    if (!streaming && (decode_options.beam_width > 1 || decode_options.vocabulary_boost >= 0.0f || decode_options.prefer_latin))
         params.family = &decode_options.ext;
     const auto& language_hint = request.language;
     if (!language_hint.empty() && language_hint != "auto") params.language = language_hint.c_str();
-    if (!pointers.empty() && decode_options.vocabulary_boost != 0.0f) {
-        const bool supported = !streaming && transcribe_model_supports(model_.get(), TRANSCRIBE_FEATURE_VOCABULARY);
-        vocabulary = supported ? XSL_VOCAB_APPLIED : XSL_VOCAB_UNSUPPORTED;
-        if (supported) {
+    if (decode_options.vocabulary_boost != 0.0f) {
+        if (!terms.empty() && transcribe_model_supports(model_.get(), TRANSCRIBE_FEATURE_VOCABULARY)) {
+            pointers.reserve(terms.size());
+            for (const auto& term : terms) pointers.push_back(term.c_str());
             params.vocabulary = pointers.data();
             params.n_vocabulary = int32_t(pointers.size());
+            vocabulary = XSL_VOCAB_APPLIED;
+        } else if (!terms.empty()) {
+            vocabulary = XSL_VOCAB_UNSUPPORTED;
         }
     }
 
@@ -731,13 +741,23 @@ Json Engine::transcribe(Control& control) {
         compute_time += Clock::now() - start;
         return result;
     };
-    if (streaming && timed([&] { return transcribe_stream_begin(session.get(), &params, nullptr); }) != TRANSCRIBE_OK)
+    transcribe_stream_params stream_params{};
+    transcribe_stream_params_init(&stream_params);
+    const bool valid_context = model_id_ == nemotron_id ?
+        nemotron_supports_chunk(request.stream_ms, transcribe_listen_nemotron_chunk_mask(model_.get())) :
+        gigaam_supports_context(request.stream_ms);
+    transcribe_listen_stream_params stream_options{
+        {sizeof(transcribe_listen_stream_params), TRANSCRIBE_EXT_KIND_LISTEN_STREAM},
+        valid_context ? request.stream_ms : 0,
+        decode_options.vocabulary_boost, decode_options.prefer_latin};
+    stream_params.family = &stream_options.ext;
+    if (streaming && timed([&] { return transcribe_stream_begin(session.get(), &params, &stream_params); }) != TRANSCRIBE_OK)
         return error(XSL_ENGINE_ERROR);
     size_t fed = 0;
     auto status = TRANSCRIBE_OK;
     while (sample.empty() && !recording.closed && !control.cancelled && status == TRANSCRIBE_OK) {
         const auto count = recording.count.load(std::memory_order_acquire);
-        if (streaming && count - fed >= sample_rate / 4) {
+        if (streaming && count - fed >= sample_rate / 50) {
             status = timed([&] {
                 return transcribe_stream_feed(session.get(), recording.samples.data() + fed, int(count - fed), nullptr);
             });

@@ -86,6 +86,7 @@ private:
     void expire_file_requests(Clock::time_point now);
     void notify_diagnostic(XPLMPluginID id);
     void refresh_language();
+    void refresh_microphones(bool manual = false);
     void sample_engine_memory(Clock::time_point now);
     float tick();
     void wake_flight_loop();
@@ -122,7 +123,7 @@ private:
     void select_startup_model();
     void try_startup_model();
     void finish_startup_model(uint32_t state);
-    std::string candidate_path(bool allow_previous = true) const;
+    std::pair<std::string, std::string> candidate_paths() const;
     const Json* selected_entry() const;
     std::string compute_label(const std::string& id) const;
 
@@ -132,7 +133,7 @@ private:
     static const char* test_source_label(TestSource source);
     static void setting_tooltip(const char* key);
     static void settings_label(const char* key, const char* hint = nullptr);
-    static bool begin_paired_fields(const char* id);
+    static bool begin_paired_fields(const char* id, float column_gap = 0.f);
     static void end_paired_fields();
     static bool settings_checkbox(const char* key, bool* value, const char* hint = nullptr);
     static constexpr float paired_fields_min_width = 470.f;
@@ -142,6 +143,7 @@ private:
     bool draw_engine_settings();
     bool draw_models();
     void draw_model_heading();
+    void draw_model_details(const ModelInfo& model, const Json* artifact, bool installed);
     void draw_models_folder();
     bool draw_model_memory();
     bool draw_compute();
@@ -217,9 +219,11 @@ private:
     const char* engine_failure_ = nullptr;
     TestSource test_source_ = TestSource::microphone;
     bool wav_picker_failed_ = false, folder_picker_failed_ = false, scan_error_ = false, catalog_error_ = false;
+    bool models_folder_unavailable_ = false;
     float test_level_dbfs_ = -60.f;
     MicrophoneTest microphone_test_;
     bool microphone_page_active_ = false;
+    Clock::time_point next_microphone_refresh_{};
     struct LastTest {
         TestSource source;
         std::string model, quantization;

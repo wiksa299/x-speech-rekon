@@ -21,8 +21,6 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
-#else
-extern char** environ;
 #endif
 #endif
 
@@ -191,9 +189,7 @@ bool Process::Impl::spawn() {
             const bool attr_ready = posix_spawnattr_init(&attributes) == 0;
             auto executable = path.string();
             char preferences_arg[] = "--write-preferences";
-            char clipboard_arg[] = "--clipboard";
-            char* args[] = {executable.data(), mode == Mode::engine ? nullptr :
-                mode == Mode::preferences ? preferences_arg : clipboard_arg, nullptr};
+            char* args[] = {executable.data(), mode == Mode::preferences ? preferences_arg : nullptr, nullptr};
             if (attr_ready && posix_spawnattr_setpgroup(&attributes, 0) == 0 &&
                 posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) == 0 &&
                 (mode == Mode::engine || (pipe_cloexec(wake) && fcntl(input[1], F_SETFL, O_NONBLOCK) == 0)) &&

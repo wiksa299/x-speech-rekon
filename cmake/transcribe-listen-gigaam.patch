@@ -31,7 +31,7 @@
  
  #include "ggml-backend.h"
  #include "ggml.h"
-@@ -273,6 +274,19 @@
+@@ -333,6 +334,19 @@
      }
  }
  
@@ -51,7 +51,7 @@
  // Run RNN-T greedy decode against the encoder output. `encoded` is a
  // host-side buffer laid out [T_enc * d_model] in T-major order (each
  // contiguous d_model-sized chunk is one time step's encoder vector) —
-@@ -286,7 +300,8 @@
+@@ -346,7 +360,8 @@
                                       int                        T_enc,
                                       int                        max_symbols_per_step,
                                       std::vector<int> &         out_tokens,
@@ -61,7 +61,7 @@
      out_tokens.clear();
      out_frames.clear();
  
-@@ -349,6 +364,7 @@
+@@ -409,6 +424,7 @@
      constexpr int lookahead_max = 32;
      int           lookahead     = lookahead_min;
      int           t             = 0;
@@ -69,7 +69,7 @@
      while (t < T_enc) {
          if (predictor_dirty) {
              if (fresh) {
-@@ -380,6 +396,11 @@
+@@ -440,6 +456,11 @@
          // Commit the first token and candidate predictor state at its frame.
          t += offset;
          int tok = span_tokens[offset];
@@ -81,7 +81,7 @@
          out_tokens.push_back(tok);
          out_frames.push_back(t);
          h_cur           = h_next;
-@@ -404,6 +425,10 @@
+@@ -464,6 +485,10 @@
                  break;
              }
              // A token commits the candidate state and invalidates the cache.
@@ -106,18 +106,18 @@
  #include "weights.h"
  
  #include <algorithm>
-@@ -121,6 +124,10 @@
-         return st;
+@@ -127,6 +130,10 @@
+         m->set_language_aliases({ "auto" });
+         m->caps.supports_language_detect = false;
      }
- 
++
 +    set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY,
 +                m->variant == "gigaam-v4-e2e-rnnt" && m->hparams.head_kind == HeadKind::RNNT &&
 +                m->tok.model_type() == "bpe");
-+
+ 
      // Long audio is windowed internally (plan_windows): no practical limit.
      m->caps.max_audio_ms = 0;
- 
-@@ -471,6 +478,46 @@
+@@ -482,6 +489,46 @@
      out.resize(static_cast<size_t>(T_enc) * D);
      ggml_backend_tensor_get(enc_t, out.data(), 0, out.size() * sizeof(float));
      return TRANSCRIBE_OK;
@@ -164,7 +164,7 @@
  }
  
  // Host-side RNN-T / CTC greedy decode of one utterance's encoder slice,
-@@ -488,7 +535,8 @@
+@@ -499,7 +546,8 @@
                                        const float *   encoded,
                                        int             T_enc,
                                        int             d_enc,
@@ -174,36 +174,27 @@
      const int64_t t_dec_start = ggml_time_us();
  
      // Per-utterance encoder-output dump (single-shot == reference; batched ==
-@@ -508,7 +556,7 @@
+@@ -519,7 +567,7 @@
  
      if (gm->hparams.head_kind == HeadKind::RNNT) {
-         if (auto st = decode_rnnt_greedy(gm->host_decoder, gm->hparams, encoded, T_enc,
--                                         /*max_symbols=*/10, tokens, frames);
-+                                         /*max_symbols=*/10, tokens, frames, bias);
+         if (auto st = decode_rnnt_greedy(gm->host_decoder, gm->hparams, encoded, T_enc, gm->hparams.rnnt_max_symbols,
+-                                         tokens, frames);
++                                         tokens, frames, bias);
              st != TRANSCRIBE_OK) {
              return st;
          }
-@@ -550,7 +598,7 @@
- 
- }  // namespace
- 
--transcribe_status run(transcribe_session * session, const float * pcm, int n_samples, const transcribe_run_params *) {
-+transcribe_status run(transcribe_session * session, const float * pcm, int n_samples, const transcribe_run_params * params) {
-     if (session == nullptr || pcm == nullptr || n_samples <= 0) {
-         return TRANSCRIBE_ERR_INVALID_ARG;
-     }
-@@ -597,6 +645,10 @@
-     if (mel_n_frames <= 0) {
+@@ -623,6 +671,10 @@
          return TRANSCRIBE_ERR_GGUF;
      }
-+
+ 
 +    const auto boost = build_vocabulary_boost(*gm, params);
 +    gc->listen_vocabulary_applied = !boost.empty();
 +    const auto * bias = gc->listen_vocabulary_applied ? &boost : nullptr;
- 
++
      // Audio that fits one window runs single-shot. Longer audio is encoded
      // window by window (plan_windows); each window's kept frames are
-@@ -626,7 +678,7 @@
+     // stitched into one encoder sequence that the greedy decoder consumes in
+@@ -651,7 +703,7 @@
                                               static_cast<long long>(gc->enc_host.size()), enc_shape, 2,
                                               "decoder.rnnt.encoded");
          }
@@ -212,7 +203,7 @@
      }
  
      const int64_t      t_enc_start = ggml_time_us();
-@@ -677,7 +729,7 @@
+@@ -703,7 +755,7 @@
      gc->t_encode_us = ggml_time_us() - t_enc_start;
      gc->enc_host    = std::move(stitched);
  
@@ -221,7 +212,7 @@
  }
  
  // Offline batch (transcribe_run_batch): B utterances through ONE Conformer
-@@ -924,6 +976,14 @@
+@@ -950,6 +1002,14 @@
      return run_batch_per_utterance(session, pcm, n_samples, n, params);
  }
  
@@ -236,7 +227,7 @@
  }  // namespace
  
  const Arch arch = {
-@@ -937,7 +997,8 @@
+@@ -963,7 +1023,8 @@
      /*.stream_feed      =*/nullptr,
      /*.stream_finalize  =*/nullptr,
      /*.stream_reset     =*/nullptr,

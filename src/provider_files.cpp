@@ -22,6 +22,7 @@ void Provider::expire_file_requests(Clock::time_point now) {
     };
     if (expire(scan_ticket_)) {
         scan_error_ = true;
+        if (!folder_change_) models_folder_unavailable_ = true;
         folder_change_.reset();
         if (boot_selection_) select_startup_model();
     }
@@ -41,6 +42,7 @@ void Provider::on_file_event(const std::string& type, const Json& message, Clock
         const auto folder_change = std::exchange(folder_change_, std::nullopt);
         scan_error_ = message.value("status", "error") != "ok";
         if (scan_error_) {
+            if (!folder_change) models_folder_unavailable_ = true;
             record_incident(XSL_ENGINE_ERROR);
             if (boot_selection_) select_startup_model();
             return;
@@ -55,6 +57,7 @@ void Provider::on_file_event(const std::string& type, const Json& message, Clock
             save_preferences();
         }
         scan_truncated_ = message.value("truncated", false);
+        models_folder_unavailable_ = false;
         models_ = items;
         if (boot_selection_) select_startup_model();
     } else if (type == "identify" && identify_ticket_.matches(ticket) && !identify_ticket_.expired(now)) {
@@ -131,8 +134,10 @@ bool Provider::file_request(FileRequest& pending, Json command, Clock::duration 
 void Provider::scan() {
     scan_deferred_ = bool(scan_ticket_);
     if (scan_deferred_) return;
+    const bool require_directory = folder_ != root_ / "models";
     scan_error_ = !file_request(scan_ticket_, {{"type", "scan"}, {"path", folder_.u8string()},
-                                              {"catalog", catalog_}}, 90s);
+                                              {"catalog", catalog_}, {"require_directory", require_directory}}, 90s);
+    if (scan_error_) models_folder_unavailable_ = true;
 }
 
 void Provider::change_models_folder(std::string path, bool require_directory) {
@@ -211,17 +216,16 @@ void Provider::finish_startup_model(uint32_t state) {
     save_preferences();
 }
 
-std::string Provider::candidate_path(bool allow_previous) const {
+std::pair<std::string, std::string> Provider::candidate_paths() const {
     std::string previous;
     for (const auto& model : models_) {
-        if (usable_model(model) && model.value("id", "") == selected_id_ &&
-            model.value("quant", "") == selected_quant_) {
-            const auto path = model.at("path").get<std::string>();
-            if (!model.value("previous", false)) return path;
-            if (allow_previous && previous.empty()) previous = path;
+        if (usable_model(model) && model.at("id") == selected_id_ && model.at("quant") == selected_quant_) {
+            const auto& path = model.at("path").get_ref<const std::string&>();
+            if (!model.value("previous", false)) return {path, {}};
+            if (previous.empty()) previous = path;
         }
     }
-    return previous;
+    return {{}, std::move(previous)};
 }
 
 } // namespace xsl

@@ -10,7 +10,7 @@ namespace xsl {
 
 class EngineSupervisor {
 public:
-    enum class Fault { none, start, hello_timeout, protocol, disconnected };
+    enum class Fault { none, not_running, start, hello_timeout, protocol, disconnected };
     struct Hello {
         std::string version;
         Json devices;

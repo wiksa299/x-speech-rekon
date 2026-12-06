@@ -38,10 +38,11 @@ int locale_test_engine() {
     Json deferred_identification;
     std::string language;
     bool diagnostic_timings = false;
+    bool streamed = false;
     const auto emit_transcript = [&](const Json& session) {
         Json result = {{"type", "result"}, {"status", XSL_OK}, {"session", session},
             {"text", "Heading select."}, {"language", language}, {"vocabulary", XSL_VOCAB_NONE},
-            {"capture_ms", 500}, {"compute_ms", 10}};
+            {"capture_ms", 500}, {"compute_ms", 10}, {"streamed", streamed}};
         if (diagnostic_timings)
             result["timings"] = {{"already_loaded", true}, {"audio_ms", 2}, {"encode_ms", 5},
                 {"decode_ms", 3}, {"compute", "CPU"}};
@@ -132,6 +133,7 @@ int locale_test_engine() {
             } else {
                 language = cmd.at("language").get<std::string>();
                 diagnostic_timings = cmd.value("diagnostic_timings", false);
+                streamed = cmd.value("early", false) && cmd.value("wav", "").empty();
                 if (cmd.value("wav", "").empty())
                     emit({{"type", "capture"}, {"session", cmd.at("session")},
                           {"first_audio_ns", monotonic_ns()}, {"level", 0.25f}});

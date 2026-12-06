@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Offer adjustable lexical bias during early decoding with Nemotron 3.5 and both GigaAM models. Add per-model timing profiles, and an optional English alphabet preference for GigaAM v4.
+- Show the decoder head in Model details for every model, with the label in English, French and Spanish.
+- Show the decoding mode and start time in Activity, identify failed operations in Diagnostics, and refine the settings columns and scrolling.
+- Offer adjustable lexical bias during streaming decoding with Nemotron 3.5 and both GigaAM models. Add per-model chunk durations and an optional preference for English in GigaAM v4.
 - Add Parakeet Ultra, GigaAM Multilingual v2 and Granite Speech 5.0 TurboCTC 470M in Q4_K_M, Q6_K and Q8_0. Ultra and Granite support adjustable lexical bias. GigaAM Multilingual v2 can use an explicit speech language.
 - Report inaccessible model folders, and show both file sizes when only the previous Fluid Speech Pro file is installed.
 - Reject empty test catalogs and verify the content of the French and Spanish reference transcriptions in the Windows package checks.

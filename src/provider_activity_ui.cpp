@@ -145,10 +145,20 @@ void Provider::draw_recent_requests() {
                 ImGui::PushStyleColor(ImGuiCol_Text, state_color);
                 ImGui::TextWrapped("%s", state);
                 ImGui::PopStyleColor();
-                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing.x, open ? detail_gap : preview_gap});
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing.x, preview_gap});
                 ImGui::EndTable();
                 ImGui::PopStyleVar();
             }
+            ImGui::PopStyleVar();
+
+            const auto time = local_time(row.when, "%H:%M:%S");
+            const char* mode = row.source != TestSource::microphone && row.status == XSL_OK && !row.pending ?
+                tr("activity_full_recording") : row.streamed ?
+                tr(*row.streamed ? "activity_streaming" : "activity_after_release") : nullptr;
+            ImGui::SetCursorPosX(source_x);
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing.x, open ? detail_gap : preview_gap});
+            if (mode && !time.empty()) ImGui::TextDisabled("%s · %s", mode, time.c_str());
+            else ImGui::TextDisabled("%s", mode ? mode : time.c_str());
             ImGui::PopStyleVar();
 
             if (open) {

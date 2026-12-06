@@ -13,26 +13,26 @@ bool Provider::usable_model(const Json& model) {
 }
 
 void Provider::expire_file_requests(Clock::time_point now) {
-    const auto expire = [&](FileRequest& request) {
+    const auto expire = [&](FileRequest& request, const char* message_key) {
         if (!request.expired(now)) return false;
         engine_.send({{"type", "cancel_file"}, {"ticket", request.id}});
         request = {};
-        record_incident(XSL_TIMEOUT);
+        record_incident(XSL_TIMEOUT, message_key);
         return true;
     };
-    if (expire(scan_ticket_)) {
+    if (expire(scan_ticket_, "model_scan_timed_out")) {
         scan_error_ = true;
         if (!folder_change_) models_folder_unavailable_ = true;
         folder_change_.reset();
         if (boot_selection_) select_startup_model();
     }
-    if (expire(identify_ticket_)) {
+    if (expire(identify_ticket_, "model_verification_timed_out")) {
         model_error_ = true;
         if (startup_candidate_) try_startup_model();
     }
-    if (expire(browse_ticket_)) folder_picker_failed_ = true;
-    if (expire(wav_ticket_)) wav_picker_failed_ = true;
-    if (expire(download_ticket_)) download_state_ = "error";
+    if (expire(browse_ticket_, "folder_picker_timed_out")) folder_picker_failed_ = true;
+    if (expire(wav_ticket_, "wav_picker_timed_out")) wav_picker_failed_ = true;
+    if (expire(download_ticket_, "model_download_timed_out")) download_state_ = "error";
 }
 
 void Provider::on_file_event(const std::string& type, const Json& message, Clock::time_point now) {
@@ -43,7 +43,7 @@ void Provider::on_file_event(const std::string& type, const Json& message, Clock
         scan_error_ = message.value("status", "error") != "ok";
         if (scan_error_) {
             if (!folder_change) models_folder_unavailable_ = true;
-            record_incident(XSL_ENGINE_ERROR);
+            record_incident(XSL_ENGINE_ERROR, "could_not_scan_the_models_folder");
             if (boot_selection_) select_startup_model();
             return;
         }
@@ -64,6 +64,7 @@ void Provider::on_file_event(const std::string& type, const Json& message, Clock
         identify_ticket_ = {};
         if (message.value("status", "ok") != "ok") {
             model_error_ = true;
+            record_incident(XSL_MODEL_UNAVAILABLE, "could_not_verify_model_file");
             if (startup_candidate_) try_startup_model();
             return;
         }
@@ -89,19 +90,19 @@ void Provider::on_file_event(const std::string& type, const Json& message, Clock
                     model["state"] = "corrupt";
             }
             model_error_ = true;
-            record_incident(XSL_MODEL_UNAVAILABLE);
+            record_incident(XSL_MODEL_UNAVAILABLE, "could_not_verify_model_file");
             if (startup_candidate_) try_startup_model();
         }
     } else if (type == "browse" && browse_ticket_.matches(ticket) && !browse_ticket_.expired(now)) {
         browse_ticket_ = {};
         folder_picker_failed_ = message.value("status", "error") != "ok";
-        if (folder_picker_failed_) record_incident(XSL_ENGINE_ERROR);
+        if (folder_picker_failed_) record_incident(XSL_ENGINE_ERROR, "could_not_open_the_folder_picker");
         auto path = message.value("path", "");
         if (!folder_picker_failed_ && !path.empty()) change_models_folder(std::move(path), true);
     } else if (type == "browse_wav" && wav_ticket_.matches(ticket) && !wav_ticket_.expired(now)) {
         wav_ticket_ = {};
         wav_picker_failed_ = message.value("status", "error") != "ok";
-        if (wav_picker_failed_) record_incident(XSL_ENGINE_ERROR, XSL_STAGE_NONE, TestSource::wav);
+        if (wav_picker_failed_) record_incident(XSL_ENGINE_ERROR, "could_not_open_the_wav_file_picker");
         auto path = message.value("path", "");
         if (!wav_picker_failed_ && !path.empty()) start_test(TestSource::wav, std::move(path));
     } else if (type == "download_progress" && download_ticket_.matches(ticket) && !download_ticket_.expired(now)) {
@@ -117,16 +118,16 @@ void Provider::on_file_event(const std::string& type, const Json& message, Clock
         if (download_state_ == "ok") {
             download_state_.clear();
             scan();
-        } else if (download_state_ != "cancelled") record_incident(XSL_ENGINE_ERROR);
+        } else if (download_state_ != "cancelled") {
+            record_incident(XSL_ENGINE_ERROR, download_state_ == "exists" ? "model_filename_conflict" :
+                "could_not_install_the_download");
+        }
     }
 }
 bool Provider::file_request(FileRequest& pending, Json command, Clock::duration timeout) {
     const auto ticket = ++next_ticket_;
     command["ticket"] = ticket;
-    if (!engine_.send(command)) {
-        record_incident(XSL_ENGINE_RESTARTING);
-        return false;
-    }
+    if (!engine_.send(command)) return false;
     pending = {ticket, Clock::now() + timeout};
     return true;
 }

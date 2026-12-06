@@ -41,8 +41,7 @@ enum class TestSource { microphone, reference, wav };
 struct Incident {
     std::time_t when;
     uint32_t status;
-    uint32_t stage;
-    TestSource source;
+    const char* message_key;
 };
 
 struct Activity {
@@ -50,11 +49,13 @@ struct Activity {
     uint64_t session;
     std::string name;
     uint32_t status;
+    std::time_t when{};
     uint32_t stage = XSL_STAGE_NONE;
     uint32_t vocabulary = XSL_VOCAB_NONE;
     std::string model, quant, text;
     ActivityProgress progress;
     std::optional<uint32_t> latency_ms;
+    std::optional<bool> streamed;
     TestSource source = TestSource::microphone;
     bool pending = false;
     bool expanded = false;
@@ -75,8 +76,7 @@ private:
     enum class EngineMode { enabled, suspended, disabled };
     static void menu_callback(void* owner, void*);
     static float tick_callback(float, float, int, void* owner);
-    void record_incident(uint32_t status, uint32_t stage = XSL_STAGE_NONE,
-                         TestSource source = TestSource::microphone);
+    void record_incident(uint32_t status, const char* message_key);
     void restart_engine(bool recovery = false);
     void change_engine_mode(EngineMode mode);
     void reset_engine(uint32_t status, Clock::time_point now);
@@ -127,16 +127,20 @@ private:
     const Json* selected_entry() const;
     std::string compute_label(const std::string& id) const;
 
+    static const char* status_key(uint32_t code);
     static const char* status_label(uint32_t code);
+    static const char* activity_status_key(uint32_t status, uint32_t stage, TestSource source);
     static const char* activity_status(uint32_t status, uint32_t stage, TestSource source);
+    static std::string local_time(std::time_t when, const char* format);
     static TextTone request_status_tone(uint32_t status);
     static const char* test_source_label(TestSource source);
     static void setting_tooltip(const char* key);
     static void settings_label(const char* key, const char* hint = nullptr);
-    static bool begin_paired_fields(const char* id, float column_gap = 0.f);
+    static bool begin_paired_fields(const char* id);
     static void end_paired_fields();
     static bool settings_checkbox(const char* key, bool* value, const char* hint = nullptr);
     static constexpr float paired_fields_min_width = 470.f;
+    static constexpr float paired_fields_gap = 20.f;
     static constexpr ImVec4 primary_button{0.16f, 0.36f, 0.57f, 1};
 
     void draw();

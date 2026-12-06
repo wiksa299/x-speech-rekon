@@ -46,12 +46,12 @@ void Provider::draw_micro_settings() {
         settings_label("border_opacity");
         ImGui::TableNextColumn();
     }
-    ImGui::SetNextItemWidth(-1);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
     changed |= ImGui::SliderInt("##background-opacity", &micro_opacity_, 0, 100, "%d%%",
                                 ImGuiSliderFlags_AlwaysClamp);
     if (paired) ImGui::TableNextColumn();
     else settings_label("border_opacity");
-    ImGui::SetNextItemWidth(-1);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
     changed |= ImGui::SliderInt("##border-opacity", &micro_border_opacity_, 0, 100, "%d%%",
                                 ImGuiSliderFlags_AlwaysClamp);
     if (paired) end_paired_fields();

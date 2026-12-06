@@ -369,9 +369,12 @@ static void check_scroll_page() {
     bool overflow = false, scrollbar = false, rounded_track = false, thumb_over_track = false;
     bool neutral_separator = false, inset_ends = false;
     float width = 0.f, content_width = 0.f, scrollbar_width = 0.f, scroll_y = 0.f;
+    bool fixed_root = false;
     Window window([&] {
         auto* draw = ImGui::GetWindowDrawList();
-        const auto bottom = ImGui::GetCurrentWindow()->InnerRect.Max.y;
+        const auto* root = ImGui::GetCurrentWindow();
+        fixed_root = !root->ScrollbarY && root->Scroll.y == 0.f && root->ScrollMax.y == 0.f;
+        const auto bottom = root->InnerRect.Max.y;
         push_settings_style();
         const int separator_index = draw->IdxBuffer.Size;
         require(begin_settings_tabs("settings-tabs"), "tab bar is visible");
@@ -419,6 +422,7 @@ static void check_scroll_page() {
         ImGui::EndTabBar();
         pop_settings_style();
     });
+    window.set_scroll_enabled(false);
     window.show("Scrollbar test");
     auto& host = plugins[0].window;
     const auto id = reinterpret_cast<XPLMWindowID>(&host);
@@ -429,7 +433,8 @@ static void check_scroll_page() {
         host.right = host.left + window_width;
         render();
         require(neutral_separator, "a one-unit grey line separates the tabs from the page");
-        require(!scrollbar && width > 0.f && content_width == width, "short page does not reserve a scrollbar gutter");
+        require(fixed_root && !scrollbar && width > 0.f && content_width == width,
+                "short page does not reserve either scrollbar gutter");
         overflow = true;
         render();
         require(scrollbar && content_width == width - scrollbar_width - 8.f, "scrolling page has an eight-unit gutter");
@@ -439,11 +444,16 @@ static void check_scroll_page() {
         mouse_y = host.top - 100;
         host.handleMouseWheelFunc(id, mouse_x, mouse_y, 0, -1, host.refcon);
         render();
-        require(scroll_y > 0.f, "wheel scrolls the page");
+        require(fixed_root && scroll_y > 0.f, "the wheel scrolls only the page");
+        mouse_x = host.right - 4;
+        mouse_y = host.top - 100;
+        host.handleMouseWheelFunc(id, mouse_x, mouse_y, 0, -3, host.refcon);
+        render();
+        require(fixed_root, "the outer edge cannot scroll the window");
         mouse_x = mouse_y = 0;
         overflow = false;
         render();
-        require(!scrollbar && content_width == width, "scrollbar gutter disappears when the content fits");
+        require(fixed_root && !scrollbar && content_width == width, "scrollbar gutter disappears when the content fits");
     }
 }
 
@@ -544,6 +554,8 @@ int main(int argc, char** argv) {
             const auto helper = root / "bin/xsl-engine";
             fs::create_symlink(fs::absolute(argv[0]), helper);
             EngineSupervisor engine(helper);
+            require(engine.drain(Clock::now()).fault == EngineSupervisor::Fault::not_running,
+                    "the initial stopped state is distinct from a lost connection");
             const auto until = [&](auto predicate) {
                 const auto limit = Clock::now() + 3s;
                 while (Clock::now() < limit) {
@@ -939,8 +951,8 @@ int main(int argc, char** argv) {
             // Rounded borders have a half-pixel antialiasing edge on each side.
             require(cards[1].first - cards[0].second >= 8.f && cards[1].first - cards[0].second <= 9.f,
                     "eight units between activity cards");
-            require(cards[0].second - cards[0].first >= 61.f && cards[0].second - cards[0].first <= 62.f,
-                    "two-line activity card is 62 units high");
+            require(cards[0].second - cards[0].first >= 83.f && cards[0].second - cards[0].first <= 84.f,
+                    "three-line activity card is 84 units high");
             const auto collapsed_card = vertices;
             const auto card_heading_y = static_cast<int>(cards[0].first) + 20;
             mouse_x = settings_window.left + 49;
@@ -957,7 +969,7 @@ int main(int argc, char** argv) {
             vertices = 0;
             draw(1);
             require(vertices == collapsed_card, "clicking the request details collapses the card");
-            click(65, card_heading_y + 24);
+            click(65, card_heading_y + 46);
             vertices = 0;
             draw(1);
             require(vertices > collapsed_card, "clicking the collapsed transcript preview expands the card");
@@ -1176,9 +1188,26 @@ int main(int argc, char** argv) {
         draw(1);
         click(320, 111); // Restart engine.
         require(!read_dataref(XSL_DATAREF_SERVICE_READY), "manual restart marks service offline");
+        provider_request();
         wait_for_engine();
         require(read_dataref(XSL_DATAREF_MODEL_STATE) == XSL_MODEL_MISSING &&
                 !read_dataref(XSL_DATAREF_PTT_BUSY), "idle after restart");
+        fs::remove(clipboard);
+        click(367, 28); // Diagnostics.
+        click(93, 68); // Copy diagnostics.
+        std::string restarted_report;
+        const auto report_deadline = Clock::now() + 2s;
+        do {
+            draw(1);
+            std::ifstream file(clipboard);
+            restarted_report.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+            if (restarted_report.find("MODEL_UNAVAILABLE") != std::string::npos) break;
+            std::this_thread::sleep_for(10ms);
+        } while (Clock::now() < report_deadline);
+        require(restarted_report.find("MODEL_UNAVAILABLE") != std::string::npos &&
+                restarted_report.find("ENGINE_LOST") == std::string::npos &&
+                restarted_report.find("ENGINE_RESTARTING") == std::string::npos,
+                "startup, a manual restart and a request during restart are not engine incidents");
         provider_window.right = provider_window.left + 560;
         provider_window.bottom = provider_window.top - 460;
         click(252, 28);

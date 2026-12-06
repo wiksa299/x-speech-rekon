@@ -5,24 +5,27 @@
 
 namespace xsl {
 
-const char* Provider::status_label(uint32_t code) {
+const char* Provider::status_key(uint32_t code) {
     switch (code) {
-    case XSL_OK: return tr("ready");
-    case XSL_BUSY: return tr("microphone_in_use");
-    case XSL_MODEL_UNAVAILABLE: return tr("model_unavailable");
-    case XSL_MIC_UNAVAILABLE: return tr("microphone_unavailable");
-    case XSL_ENGINE_LOST: return tr("engine_stopped");
-    case XSL_ENGINE_RESTARTING: return tr("engine_starting");
-    case XSL_ENGINE_DISABLED: return tr("engine_disabled");
-    case XSL_ENGINE_SUSPENDED: return tr("engine_suspended");
-    case XSL_TIMEOUT: return tr("timed_out");
-    case XSL_CANCELLED: return tr("cancelled");
-    case XSL_NO_AUDIO: return tr("no_audio_captured");
-    case XSL_NO_SPEECH: return tr("no_speech_detected");
-    case XSL_OUTPUT_TRUNCATED: return tr("transcript_too_long");
-    default: return tr("transcription_failed");
+    case XSL_OK: return "ready";
+    case XSL_BUSY: return "microphone_in_use";
+    case XSL_MODEL_UNAVAILABLE: return "model_unavailable";
+    case XSL_MIC_UNAVAILABLE: return "microphone_unavailable";
+    case XSL_ENGINE_LOST: return "engine_stopped";
+    case XSL_ENGINE_RESTARTING: return "engine_starting";
+    case XSL_ENGINE_DISABLED: return "engine_disabled";
+    case XSL_ENGINE_SUSPENDED: return "engine_suspended";
+    case XSL_TIMEOUT: return "timed_out";
+    case XSL_CANCELLED: return "cancelled";
+    case XSL_NO_AUDIO: return "no_audio_captured";
+    case XSL_NO_SPEECH: return "no_speech_detected";
+    case XSL_OUTPUT_TRUNCATED: return "transcript_too_long";
+    case XSL_BAD_REQUEST: return "invalid_recognition_request";
+    default: return "transcription_failed";
     }
 }
+
+const char* Provider::status_label(uint32_t code) { return tr(status_key(code)); }
 
 const char* Provider::test_source_label(TestSource type) {
     switch (type) {
@@ -35,16 +38,20 @@ const char* Provider::test_source_label(TestSource type) {
     }
 }
 
-const char* Provider::activity_status(uint32_t status, uint32_t stage, TestSource source) {
+const char* Provider::activity_status_key(uint32_t status, uint32_t stage, TestSource source) {
     if (status == XSL_TIMEOUT && stage == XSL_STAGE_CAPTURE_START)
-        return tr("microphone_start_timed_out");
+        return "microphone_start_timed_out";
     if (status == XSL_TIMEOUT && stage == XSL_STAGE_CAPTURE)
-        return tr("capture_time_limit_reached");
+        return "capture_time_limit_reached";
     if (status == XSL_TIMEOUT && stage == XSL_STAGE_TRANSCRIPTION)
-        return tr("transcription_timed_out");
+        return "transcription_timed_out";
     if (status == XSL_BAD_REQUEST && source != TestSource::microphone)
-        return tr("unreadable_wav_or_longer_than_30_seconds");
-    return status_label(status);
+        return "unreadable_wav_or_longer_than_30_seconds";
+    return status_key(status);
+}
+
+const char* Provider::activity_status(uint32_t status, uint32_t stage, TestSource source) {
+    return tr(activity_status_key(status, stage, source));
 }
 
 TextTone Provider::request_status_tone(uint32_t status) {
@@ -77,10 +84,9 @@ void Provider::settings_label(const char* key, const char* hint) {
     if (hint) setting_tooltip(hint);
 }
 
-bool Provider::begin_paired_fields(const char* id, float column_gap) {
+bool Provider::begin_paired_fields(const char* id) {
     if (ImGui::GetContentRegionAvail().x < paired_fields_min_width) return false;
-    const auto padding = column_gap > 0.f ? column_gap * .5f : ImGui::GetStyle().CellPadding.x;
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {padding, control_label_gap * .5f});
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {paired_fields_gap * .5f, control_label_gap * .5f});
     if (ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) return true;
     ImGui::PopStyleVar();
     return false;

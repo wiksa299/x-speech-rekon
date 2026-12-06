@@ -45,6 +45,7 @@ Provider::Provider() : root_(plugin_root()), preferences_(preferences_path()),
     broker_([&](const Json& command) { return engine_.send(command); },
             [&](const Delivery& delivery) { pending_events_.push_back(delivery); }),
     window_([&] { draw(); }, 720, 610, root_ / "NotoSans-Regular.ttf", xplm_WindowDecorationRoundRectangle, true, 480) {
+    window_.set_scroll_enabled(false);
     load_catalog();
     initialize_interface(false);
     available_cpu_threads_ = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
@@ -125,43 +126,26 @@ float Provider::tick_callback(float, float, int, void* owner) {
     }
 }
 
-void Provider::record_incident(uint32_t status, uint32_t stage, TestSource source) {
-    switch (status) {
-    case XSL_BAD_REQUEST:
-    case XSL_MODEL_UNAVAILABLE:
-    case XSL_MIC_UNAVAILABLE:
-    case XSL_ENGINE_LOST:
-    case XSL_ENGINE_RESTARTING:
-    case XSL_TIMEOUT:
-    case XSL_NO_AUDIO:
-    case XSL_OUTPUT_TRUNCATED:
-    case XSL_ENGINE_ERROR:
-        break;
-    default:
-        return;
-    }
+void Provider::record_incident(uint32_t status, const char* message_key) {
     const auto now = std::time(nullptr);
     if (!incidents_.empty()) {
         const auto& last = incidents_.front();
-        if (last.status == status && last.stage == stage && last.source == source &&
-            last.when == now) return;
+        if (last.status == status && std::string_view(last.message_key) == message_key && last.when == now) return;
     }
-    incidents_.push_front({now, status, stage, source});
+    incidents_.push_front({now, status, message_key});
     if (incidents_.size() > 8) incidents_.pop_back();
 }
 
 void Provider::restart_engine(bool recovery) {
     const auto now = Clock::now();
     if (engine_mode_ != EngineMode::enabled) return;
-    const bool had_connection = broker_.ready() || engine_.connecting();
     const bool scheduled = engine_.restart(now, recovery);
     if (!scheduled && (!recovery || recovery_pending_ || engine_.transitioning())) return;
     // Report the service loss even if the next launch is still on cooldown.
     if (!recovery_pending_ || !recovery) {
         const bool preload_timeout = recovery && broker_.preload_timed_out(now);
         if (!recovery || preload_timeout) broker_.defer_preload(preload_timeout);
-        if (preload_timeout) record_incident(XSL_TIMEOUT);
-        else if (recovery && had_connection) record_incident(XSL_ENGINE_LOST);
+        if (recovery && protocol_fault_) record_incident(XSL_ENGINE_ERROR, "engine_communication_failed");
         reset_engine(XSL_ENGINE_RESTARTING, now);
     }
     recovery_pending_ = !scheduled;
@@ -281,20 +265,23 @@ bool Provider::receive_engine() {
     }
     switch (update.fault) {
     case EngineSupervisor::Fault::none: return false;
+    case EngineSupervisor::Fault::not_running: return true;
     case EngineSupervisor::Fault::start:
-        if (engine_status_ != XSL_ENGINE_LOST) record_incident(XSL_ENGINE_LOST);
         engine_status_ = XSL_ENGINE_LOST;
         engine_failure_ = "engine_could_not_start";
+        record_incident(XSL_ENGINE_LOST, engine_failure_);
         break;
     case EngineSupervisor::Fault::hello_timeout:
         engine_failure_ = "engine_start_timed_out";
-        record_incident(XSL_TIMEOUT);
+        record_incident(XSL_TIMEOUT, engine_failure_);
         break;
     case EngineSupervisor::Fault::protocol:
         engine_failure_ = "engine_communication_failed";
+        record_incident(XSL_ENGINE_ERROR, engine_failure_);
         break;
     case EngineSupervisor::Fault::disconnected:
         engine_failure_ = "engine_disconnected";
+        record_incident(XSL_ENGINE_LOST, engine_failure_);
         break;
     }
     return true;
@@ -319,7 +306,10 @@ float Provider::tick() {
     const bool recover = recovery_pending_ || protocol_fault_ || failed || broker_.restart_due(now);
     engine_.observe_service(!recover && broker_.service_ready(), now);
     if (engine_mode_ == EngineMode::enabled && recover) {
-        if (!recovery_pending_ && !protocol_fault_ && !failed) engine_failure_ = "engine_response_timed_out";
+        if (!recovery_pending_ && !protocol_fault_ && !failed) {
+            engine_failure_ = broker_.preload_timed_out(now) ? "model_preload_timed_out" : "engine_response_timed_out";
+            record_incident(XSL_TIMEOUT, engine_failure_);
+        }
         restart_engine(true);
         dispatch_events();
         return 0.05f;

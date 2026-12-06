@@ -122,6 +122,7 @@ enum class VocabularyBias { unsupported, adjustable_weight };
 struct ModelInfo {
     const char* id;
     const char* label;
+    const char* decoder_head;
     const char* description_key;
     bool beam;
     VocabularyBias vocabulary_bias;
@@ -129,16 +130,16 @@ struct ModelInfo {
 };
 
 inline constexpr ModelInfo model_options[] = {
-    {parakeet_v3_id, "Parakeet v3", "model_description_parakeet_v3", true, VocabularyBias::adjustable_weight, false, false},
-    {parakeet_v2_id, "Parakeet v2", "model_description_parakeet_v2", true, VocabularyBias::adjustable_weight, false, true},
-    {parakeet_110m_id, "Parakeet 110M", "model_description_parakeet_110m", true, VocabularyBias::adjustable_weight, false, true},
-    {parakeet_ultra_id, "Parakeet Ultra", "model_description_parakeet_ultra", false, VocabularyBias::adjustable_weight, false, false},
-    {gigaam_v4_id, "GigaAM v4", "model_description_gigaam_v4", true, VocabularyBias::adjustable_weight, true, false},
-    {gigaam_multilingual_v2_id, "GigaAM Multilingual v2", "model_description_gigaam_multilingual_v2", false, VocabularyBias::adjustable_weight, true, false},
-    {granite_multilingual_id, "Granite Speech 5.0 TurboCTC 470M", "model_description_granite_multilingual", false, VocabularyBias::adjustable_weight, false, false},
-    {nemotron_id, "Nemotron 3.5 Streaming", "model_description_nemotron", false, VocabularyBias::adjustable_weight, true, false},
-    {fluid_mini_id, "Fluid Speech Mini", "model_description_fluid_mini", true, VocabularyBias::adjustable_weight, false, true},
-    {fluid_pro_id, "Fluid Speech Pro", "model_description_fluid_pro", true, VocabularyBias::adjustable_weight, false, false},
+    {parakeet_v3_id, "Parakeet v3", "TDT", "model_description_parakeet_v3", true, VocabularyBias::adjustable_weight, false, false},
+    {parakeet_v2_id, "Parakeet v2", "TDT", "model_description_parakeet_v2", true, VocabularyBias::adjustable_weight, false, true},
+    {parakeet_110m_id, "Parakeet 110M", "TDT", "model_description_parakeet_110m", true, VocabularyBias::adjustable_weight, false, true},
+    {parakeet_ultra_id, "Parakeet Ultra", "TDT", "model_description_parakeet_ultra", false, VocabularyBias::adjustable_weight, false, false},
+    {gigaam_v4_id, "GigaAM v4", "RNN-T", "model_description_gigaam_v4", true, VocabularyBias::adjustable_weight, true, false},
+    {gigaam_multilingual_v2_id, "GigaAM Multilingual v2", "RNN-T", "model_description_gigaam_multilingual_v2", false, VocabularyBias::adjustable_weight, true, false},
+    {granite_multilingual_id, "Granite Speech 5.0 TurboCTC 470M", "CTC", "model_description_granite_multilingual", false, VocabularyBias::adjustable_weight, false, false},
+    {nemotron_id, "Nemotron 3.5 Streaming", "RNN-T", "model_description_nemotron", false, VocabularyBias::adjustable_weight, true, false},
+    {fluid_mini_id, "Fluid Speech Mini", "TDT", "model_description_fluid_mini", true, VocabularyBias::adjustable_weight, false, true},
+    {fluid_pro_id, "Fluid Speech Pro", "TDT", "model_description_fluid_pro", true, VocabularyBias::adjustable_weight, false, false},
 };
 
 inline const ModelInfo* find_model_info(std::string_view id) {

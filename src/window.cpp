@@ -616,7 +616,11 @@ void Window::draw() {
     ImGui::SetNextWindowBgAlpha(opacity_);
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings;
-    if (!scroll_enabled_) flags |= ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    if (!scroll_enabled_) {
+        flags |= ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+        // Child pages own the scroll extent inside a fixed window.
+        ImGui::SetNextWindowContentSize({0.f, 1.f});
+    }
     ImGui::Begin("##xsl", nullptr, flags);
     try { draw_content_(); }
     catch (const std::exception&) {

@@ -806,7 +806,7 @@ Json Engine::transcribe(Control& control) {
         candidates.push_back(std::move(value));
     }
     Json result{{"status", XSL_OK}, {"text", std::move(text)}, {"candidates", std::move(candidates)},
-            {"language", language},
+            {"language", language}, {"streamed", streaming && sample.empty()},
             {"vocabulary", vocabulary}, {"capture_ms", count * 1000 / sample_rate},
             {"compute_ms", std::chrono::duration_cast<std::chrono::milliseconds>(compute_time).count()}};
     if (diagnostics) {

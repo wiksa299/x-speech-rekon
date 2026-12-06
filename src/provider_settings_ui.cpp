@@ -152,15 +152,20 @@ bool Provider::draw_engine_settings() {
         }
         ImGui::TextDisabled("%s", available);
     }
-    if (columns) end_paired_fields();
     const auto& profile = broker_.settings().profile;
-    const bool show_cpu_memory = preferences_settings_.compute == "cpu" && profile.supported();
+    const bool show_cpu_memory = show_threads && profile.supported();
     if (show_cpu_memory) {
+        if (columns) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            const auto row_spacing = ImGui::GetStyle().ItemSpacing.y;
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + row_spacing - control_label_gap);
+        }
         const bool compatible = profile.supports_reduced_cpu_memory();
         settings_label("cpu_memory", compatible ? "cpu_memory_help" : "cpu_memory_unsupported");
         auto& reduce = preferences_settings_.reduce_cpu_memory;
         const char* const modes[] = {"cpu_memory_speed", "cpu_memory_reduced"};
-        ImGui::SetNextItemWidth(std::min(280.f, ImGui::GetContentRegionAvail().x));
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
         ImGui::BeginDisabled(!compatible);
         if (ImGui::BeginCombo("##cpu-memory", tr(modes[reduce]))) {
             for (int mode = 0; mode < 2; ++mode) {
@@ -173,6 +178,7 @@ bool Provider::draw_engine_settings() {
         }
         ImGui::EndDisabled();
     }
+    if (columns) end_paired_fields();
     ImGui::EndDisabled();
 
     const auto& actual = broker_.actual_compute();
@@ -251,7 +257,7 @@ bool Provider::draw_models() {
         settings_label("quantization", "quantization_tooltip");
         ImGui::TableNextColumn();
     }
-    ImGui::SetNextItemWidth(-1);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
     if (ImGui::BeginCombo("##model", model_label(selected_id_))) {
         for (const auto& model : model_options) {
             auto quantization = default_quantization_for(model.id);
@@ -368,8 +374,18 @@ void Provider::draw_model_details(const ModelInfo& model, const Json* artifact, 
     if (blue_tree_node("model_details", ImGuiTreeNodeFlags_NoTreePushOnOpen)) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.f, 10.f});
-        if (ImGui::BeginChild("model-description", {}, settings_panel_flags))
+        if (ImGui::BeginChild("model-description", {}, settings_panel_flags)) {
+            const auto* label = tr("model_decoder_head");
+            const float head_width = ImGui::CalcTextSize(label).x + control_label_gap +
+                ImGui::CalcTextSize(model.decoder_head).x;
+            const bool head_fits = head_width <= ImGui::GetContentRegionAvail().x;
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {control_label_gap, 6.f});
+            wrapped_text(TextTone::muted, label);
+            if (head_fits) ImGui::SameLine(0.f, control_label_gap);
+            wrapped_text(TextTone::normal, model.decoder_head);
             wrapped_text(TextTone::muted, tr(model.description_key));
+            ImGui::PopStyleVar();
+        }
         ImGui::EndChild();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
@@ -437,36 +453,39 @@ bool Provider::draw_recognition_settings() {
     ImGui::BeginDisabled(broker_.busy());
     bool changed = false;
     const auto& active = broker_.settings().profile;
-    if (active.id == gigaam_v4_id) {
-        const char* modes[] = {tr("alphabet_auto"), tr("alphabet_prefer_english")};
-        int mode = preferences_settings_.gigaam_prefer_english ? 1 : 0;
-        settings_label("alphabet_preference", "alphabet_preference_hint");
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::Combo("##alphabet-preference", &mode, modes, IM_ARRAYSIZE(modes))) {
-            preferences_settings_.gigaam_prefer_english = mode == 1;
-            changed = true;
+    const bool alphabet_preference = active.id == gigaam_v4_id;
+    if (alphabet_preference || active.nemotron() || active.gigaam_multilingual_v2()) {
+        const bool paired = begin_paired_fields("recognition-language-field");
+        if (paired) ImGui::TableNextColumn();
+        settings_label("recognition_language", alphabet_preference ? "alphabet_preference_hint" : nullptr);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        if (alphabet_preference) {
+            const char* modes[] = {tr("alphabet_auto"), tr("alphabet_prefer_english")};
+            int mode = preferences_settings_.gigaam_prefer_english ? 1 : 0;
+            if (ImGui::Combo("##alphabet-preference", &mode, modes, IM_ARRAYSIZE(modes))) {
+                preferences_settings_.gigaam_prefer_english = mode == 1;
+                changed = true;
+            }
+        } else {
+            const char* nemotron_ids[] = {"auto", "en-US", "fr-FR", "es-ES"};
+            const char* gigaam_ids[] = {"auto", "en", "fr", "es"};
+            const auto* ids = active.nemotron() ? nemotron_ids : gigaam_ids;
+            auto& language = active.nemotron() ? preferences_settings_.language : preferences_settings_.gigaam_language;
+            const char* languages[] = {ui_label("auto"), "English", "Français", "Español"};
+            int index = 0;
+            for (int i = 1; i < IM_ARRAYSIZE(languages); ++i) if (language == ids[i]) index = i;
+            if (ImGui::Combo("##recognition-language", &index, languages, IM_ARRAYSIZE(languages))) {
+                language = ids[index];
+                changed = true;
+            }
         }
-    }
-    if (active.nemotron() || active.gigaam_multilingual_v2()) {
-        const char* nemotron_ids[] = {"auto", "en-US", "fr-FR", "es-ES"};
-        const char* gigaam_ids[] = {"auto", "en", "fr", "es"};
-        const auto* ids = active.nemotron() ? nemotron_ids : gigaam_ids;
-        auto& language = active.nemotron() ? preferences_settings_.language : preferences_settings_.gigaam_language;
-        const char* languages[] = {ui_label("auto"), "English", "Français", "Español"};
-        int index = 0;
-        for (int i = 1; i < IM_ARRAYSIZE(languages); ++i) if (language == ids[i]) index = i;
-        settings_label("recognition_language");
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::Combo("##recognition-language", &index, languages, IM_ARRAYSIZE(languages))) {
-            language = ids[index];
-            changed = true;
-        }
+        if (paired) end_paired_fields();
     }
     bool early = active.streaming() && preferences_settings_.early;
     if (active.streaming()) {
         const char* modes[] = {tr("early_decoding_disabled"), tr("early_decoding_enabled")};
         int mode = early ? 1 : 0;
-        const bool paired = begin_paired_fields("streaming-controls", ImGui::GetStyle().ItemSpacing.x);
+        const bool paired = begin_paired_fields("streaming-controls");
         if (paired) ImGui::TableNextColumn();
         settings_label("early_decoding");
         if (paired) {
@@ -541,7 +560,7 @@ bool Provider::draw_recognition_settings() {
         const auto& style = ImGui::GetStyle();
         const auto spacing = style.ItemSpacing.x;
         const auto room = ImGui::GetContentRegionAvail().x;
-        const auto column_width = (room - spacing) * .5f;
+        const auto column_width = (room - paired_fields_gap) * .5f;
         const auto* reset = has_weight ? ui_label("restore_default_weight") : nullptr;
         const float button_width = reset ? ImGui::CalcTextSize(reset, nullptr, true).x + 2 * style.FramePadding.x : 0.f;
         constexpr float min_slider_width = 88.f;
@@ -561,7 +580,7 @@ bool Provider::draw_recognition_settings() {
             ImGui::EndDisabled();
             ImGui::TableNextColumn();
         }
-        ImGui::SetNextItemWidth(has_weight ? -1.f : mode_width);
+        ImGui::SetNextItemWidth(has_weight ? ImGui::GetContentRegionAvail().x : mode_width);
         if (ImGui::Combo("##vocabulary-bias", &mode, modes, IM_ARRAYSIZE(modes))) {
             preferences_settings_.vocabulary_enabled = enabled = mode == 0;
             changed = true;
@@ -599,7 +618,7 @@ bool Provider::draw_recognition_settings() {
 bool Provider::draw_compute() {
     bool changed = false;
     const auto compute = compute_label(preferences_settings_.compute);
-    ImGui::SetNextItemWidth(-1);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
     ImGui::BeginDisabled(!broker_.ready() || (compute_devices_.empty() && preferences_settings_.compute == "cpu"));
     if (ImGui::BeginCombo("##compute", compute.c_str())) {
         if (ImGui::Selectable("CPU", preferences_settings_.compute == "cpu")) {
@@ -643,11 +662,11 @@ bool Provider::draw_model_memory() {
         settings_label("unload_model");
         ImGui::TableNextColumn();
     }
-    ImGui::SetNextItemWidth(-1);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
     changed |= ImGui::Combo("##load", &load, loads, 2);
     if (two_columns) ImGui::TableNextColumn();
     else settings_label("unload_model");
-    ImGui::SetNextItemWidth(-1);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
     changed |= ImGui::Combo("##unload", &unload, unloads, 3);
     if (two_columns) end_paired_fields();
     preferences_settings_.load = static_cast<LoadPolicy>(load);

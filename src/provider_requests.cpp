@@ -26,7 +26,8 @@ void Provider::validate_result(const Json& message, bool microphone_test) {
         return;
     }
     if (!string_fields(message, {"text", "language"}) || !message.at("vocabulary").is_number_unsigned() ||
-        !message.at("capture_ms").is_number_unsigned() || !message.at("compute_ms").is_number_unsigned())
+        !message.at("capture_ms").is_number_unsigned() || !message.at("compute_ms").is_number_unsigned() ||
+        (message.contains("streamed") && !message.at("streamed").is_boolean()))
         throw std::runtime_error("Invalid transcription result");
     if (const auto timings = message.find("timings"); timings != message.end()) {
         if (!timings->is_object() ||
@@ -72,6 +73,8 @@ void Provider::on_inference_event(InferenceEvent event, const Json& message, Clo
     }
     const auto path = broker_.settings().profile.path;
     const auto hash = broker_.settings().profile.sha256;
+    if (event.kind == Kind::state && !path.empty() && message.at("state") == XSL_MODEL_MISSING)
+        record_incident(XSL_MODEL_UNAVAILABLE, "could_not_load_model");
     broker_.accept(event, message, now);
     const auto& active = broker_.settings().profile;
     if (active.path != path || active.sha256 != hash) {
@@ -79,10 +82,7 @@ void Provider::on_inference_event(InferenceEvent event, const Json& message, Clo
             selected_id_ = active.id;
             selected_quant_ = active.quant;
         }
-        if (broker_.restoring_profile()) {
-            profile_recovered_ = false;
-            record_incident(XSL_MODEL_UNAVAILABLE);
-        }
+        if (broker_.restoring_profile()) profile_recovered_ = false;
     }
     if (event.kind == Kind::state) finish_startup_model(broker_.model_state());
     if (broker_.take_profile_restored()) profile_recovered_ = true;
@@ -109,6 +109,8 @@ void Provider::apply_microphone_result(const Delivery& event) {
     auto& test = microphone_test_;
     test.capturing = test.ending = false;
     test.status = event.status;
+    if (event.status == XSL_MIC_UNAVAILABLE || event.status == XSL_TIMEOUT)
+        record_incident(event.status, activity_status_key(event.status, event.stage, TestSource::microphone));
     test.has_take = event.status == XSL_OK;
     if (test.has_take) {
         test.peak = test.level = event.result.at("peak_dbfs").get<float>();
@@ -135,7 +137,21 @@ const Activity* Provider::update_activity(const Delivery& event) {
             row->status = event.status;
             row->stage = event.stage;
             row->pending = false;
-            record_incident(event.status, event.stage, row->source);
+            switch (event.status) {
+            case XSL_NO_AUDIO:
+                if (row->progress.phase() == ActivityPhase::released_before_audio) break;
+                [[fallthrough]];
+            case XSL_BAD_REQUEST:
+            case XSL_MODEL_UNAVAILABLE:
+            case XSL_MIC_UNAVAILABLE:
+            case XSL_TIMEOUT:
+            case XSL_OUTPUT_TRUNCATED:
+            case XSL_ENGINE_ERROR:
+                record_incident(event.status, activity_status_key(event.status, event.stage, row->source));
+                break;
+            default:
+                break;
+            }
             if (event.status == XSL_OK && row->progress.processing_since) {
                 row->latency_ms = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -146,6 +162,8 @@ const Activity* Provider::update_activity(const Delivery& event) {
                 row->quant = event.result.value("quant", "");
                 row->text = event.result.value("text", "");
                 row->vocabulary = event.result.value("vocabulary", uint32_t(XSL_VOCAB_NONE));
+                if (const auto streamed = event.result.find("streamed"); streamed != event.result.end())
+                    row->streamed = streamed->get<bool>();
             }
         }
     }
@@ -217,11 +235,13 @@ void Provider::deliver_to_subscriber(const Delivery& event) {
 
 void Provider::add_activity(int client, uint64_t session, uint32_t status, std::string name,
                             TestSource source, bool model_was_loaded, Clock::time_point now) {
-    record_incident(status, XSL_STAGE_NONE, source);
+    if ((status == XSL_MODEL_UNAVAILABLE && broker_.service_ready()) || status == XSL_BAD_REQUEST)
+        record_incident(status, activity_status_key(status, XSL_STAGE_NONE, source));
     Activity row{};
     row.client = client;
     row.session = session;
     row.status = status;
+    row.when = std::time(nullptr);
     row.name = std::move(name);
     row.pending = status == XSL_OK;
     row.source = source;

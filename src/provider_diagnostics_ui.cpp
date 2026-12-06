@@ -7,8 +7,7 @@
 
 namespace xsl {
 
-namespace {
-std::string incident_time(std::time_t when) {
+std::string Provider::local_time(std::time_t when, const char* format) {
     std::tm clock{};
 #ifdef _WIN32
     if (localtime_s(&clock, &when) != 0) return {};
@@ -16,10 +15,9 @@ std::string incident_time(std::time_t when) {
     if (!localtime_r(&when, &clock)) return {};
 #endif
     char formatted[32]{};
-    std::strftime(formatted, sizeof(formatted), "%Y-%m-%d %H:%M:%S", &clock);
+    std::strftime(formatted, sizeof(formatted), format, &clock);
     return formatted;
 }
-} // namespace
 
 std::vector<Provider::DisplayField> Provider::engine_memory_fields() const {
     const auto format_memory = [&](double bytes) -> std::string {
@@ -154,8 +152,8 @@ void Provider::draw_diagnostic() {
             report += tr("recent_incidents");
             report += "\n";
             for (const auto& incident : incidents_) {
-                report += incident_time(incident.when) + " " + status_name(incident.status) + " " +
-                    activity_status(incident.status, incident.stage, incident.source) + "\n";
+                report += local_time(incident.when, "%Y-%m-%d %H:%M:%S") + " " +
+                    status_name(incident.status) + " " + tr(incident.message_key) + "\n";
             }
         }
         window_.copy_diagnostics(std::move(report));
@@ -199,8 +197,8 @@ void Provider::draw_diagnostic() {
             ImGui::TextDisabled("%s", tr("no_incidents"));
         }
         for (const auto& incident : incidents_) {
-            ImGui::TextDisabled("%s", incident_time(incident.when).c_str());
-            wrapped_text(request_status_tone(incident.status), activity_status(incident.status, incident.stage, incident.source));
+            ImGui::TextDisabled("%s", local_time(incident.when, "%Y-%m-%d %H:%M:%S").c_str());
+            wrapped_text(request_status_tone(incident.status), tr(incident.message_key));
         }
     }
     ImGui::EndChild();

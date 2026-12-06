@@ -71,7 +71,7 @@ void EngineSupervisor::fail(Fault fault) {
 EngineSupervisor::Update EngineSupervisor::drain(Clock::time_point now) {
     std::lock_guard lock(mutex_);
     Update update;
-    if (phase_ == Phase::stopped) update.fault = Fault::disconnected;
+    if (phase_ == Phase::stopped) update.fault = Fault::not_running;
     if (phase_ == Phase::failed) update.fault = fault_;
     if (phase_ != Phase::waiting_for_hello && phase_ != Phase::online) return update;
 
